@@ -61,17 +61,17 @@ pub fn resolve_binary(cfg: &Config) -> Result<PathBuf> {
         return if is_executable(candidate) {
             Ok(candidate.to_path_buf())
         } else {
-            Err(Error::Usage(format!("GraphAligner not found, or not executable, at {name}")))
+            Err(Error::Tool(format!("GraphAligner not found, or not executable, at {name}")))
         };
     }
-    let path = std::env::var_os("PATH").ok_or_else(|| Error::Usage("PATH is unset".into()))?;
+    let path = std::env::var_os("PATH").ok_or_else(|| Error::Tool("PATH is unset".into()))?;
     for dir in std::env::split_paths(&path) {
         let p = dir.join(name);
         if is_executable(&p) {
             return Ok(p);
         }
     }
-    Err(Error::Usage(format!(
+    Err(Error::Tool(format!(
         "{name} is not on PATH. The walker shells out to GraphAligner (bioconda \
          graphaligner=1.0.17b); install it, or pass --graphaligner <PATH>."
     )))
@@ -96,11 +96,11 @@ pub fn version(bin: &Path) -> Result<String> {
     let out = Command::new(bin)
         .arg("--version")
         .output()
-        .map_err(|e| Error::Usage(format!("cannot run GraphAligner at {}: {e}", bin.display())))?;
+        .map_err(|e| Error::Tool(format!("cannot run GraphAligner at {}: {e}", bin.display())))?;
     let text = String::from_utf8_lossy(if out.stdout.is_empty() { &out.stderr } else { &out.stdout });
     match text.lines().next().map(str::trim).filter(|l| !l.is_empty()) {
         Some(line) if out.status.success() => Ok(line.to_string()),
-        _ => Err(Error::Usage(format!(
+        _ => Err(Error::Tool(format!(
             "GraphAligner at {} did not report a version ({}): {}",
             bin.display(),
             out.status,
@@ -162,7 +162,7 @@ pub fn run(
         return Ok(HashMap::new());
     }
     if queries.is_empty() {
-        return Err(Error::Usage("no queries in anchor pool for align".into()));
+        return Err(Error::Input("no queries in anchor pool for align".into()));
     }
     let bin = resolve_binary(cfg)?;
 
@@ -474,7 +474,7 @@ pub fn parse_gaf_multi(
     expects: &[&str],
 ) -> Result<HashMap<String, GafPath>> {
     let text = std::str::from_utf8(gaf_bytes)
-        .map_err(|e| Error::Usage(format!("GAF is not valid UTF-8: {e}")))?;
+        .map_err(|e| Error::Input(format!("GAF is not valid UTF-8: {e}")))?;
 
     let expected: std::collections::HashSet<&str> = expects.iter().copied().collect();
     let mut best_by_name: HashMap<String, (usize, Vec<&str>)> = HashMap::new();
@@ -506,11 +506,11 @@ pub fn parse_gaf_multi(
     for (name, (_matches, best)) in best_by_name {
         let num = |i: usize| -> Result<usize> {
             best[i].parse::<usize>().map_err(|e| {
-                Error::Usage(format!("GAF column {} is not a number: {e}", i + 1))
+                Error::Input(format!("GAF column {} is not a number: {e}", i + 1))
             })
         };
         let steps = parse_path(best[5]).map_err(|e| {
-            Error::Usage(format!("GAF row {name:?}: {e} ({:?})", best[5]))
+            Error::Input(format!("GAF row {name:?}: {e} ({:?})", best[5]))
         })?;
         if steps.is_empty() {
             continue; // path with no nodes: no usable alignment against this ref

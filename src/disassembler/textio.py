@@ -35,8 +35,8 @@ class _Gunzip(io.RawIOBase):
     wrapped for that reason alone.
     """
 
-    def __init__(self, gz, name):
-        self._gz, self._name = gz, name
+    def __init__(self, gz, name, raw=None):
+        self._gz, self._name, self._raw = gz, name, raw
 
     def readable(self):
         return True
@@ -50,6 +50,9 @@ class _Gunzip(io.RawIOBase):
     def close(self):
         try:
             self._gz.close()
+            # GzipFile(fileobj=...) leaves the file it was given open.
+            if self._raw is not None:
+                self._raw.close()
         finally:
             super().close()
 
@@ -63,7 +66,7 @@ def text_stream(raw, name: str = None) -> io.TextIOWrapper:
         raise ValueError(f"the input is {ZSTD_REFUSED}")
     if head.startswith(GZIP_MAGIC):
         label = name or getattr(raw, "name", None) or "the input"
-        buf = io.BufferedReader(_Gunzip(gzip.GzipFile(fileobj=buf), label))
+        buf = io.BufferedReader(_Gunzip(gzip.GzipFile(fileobj=buf), label, buf))
     # `utf-8-sig` strips a leading byte-order mark and is identical to `utf-8` when
     # there is none. With plain `utf-8` the BOM survived as U+FEFF at the head of the first
     # line, so `line.startswith(">")` was false for record 1 and the record was dropped
@@ -85,8 +88,3 @@ def read_text(path) -> str:
     """`Path(path).read_text()`, except that a gzipped file is decompressed."""
     with open_text(Path(path)) as fh:
         return fh.read()
-
-
-def decode_bytes(data: bytes) -> str:
-    """Bytes already in memory (a downloaded file) as text, gunzipped if they are gzip."""
-    return text_stream(io.BytesIO(data)).read()

@@ -1,525 +1,47 @@
 #!/usr/bin/env python3
-"""test_sieve_integration.py -- exercise `disassembler reconstruct --sieve` end to end.
+"""The `sieve` wrapper against the real binary. `test_sieve.sh` covers the binary alone.
 
-The bash test (test_sieve.sh) covers the sieve BINARY. This covers the Python SEAM
-that test can not: it stubs stage 1 (the walker, which needs GraphAligner + S3 and
-so can not run on every host) with a fake `--walker-bin`, and it stubs stage 2
-(codon MSA + FastTree) by monkey-patching `disassembler.cmd.msa.run`. Then it runs
-`pipe_reconstruct.run(...)` in-process and asserts:
-
-  - the sieve stage ran on the walker's reconstructed.fasta,
-  - stage 2 received the SIEVED file (not the raw one),
-  - the `--sieve-sketch` flag reaches the sieve binary CLI (a regression that
-    would let the flag look-like-it-works while the binary ran at its default of 64,
-    which is precisely the failure mode the gene-scale calibration doc characterises).
-
-Skips cleanly if the sieve binary or its submodule are absent.
+Classes that need the binary skip, with the reason, when none new enough is found.
 """
 import contextlib
+import gzip
 import io
+import json
 import os
 import random
 import shutil
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
-SIEVE_BIN = REPO / "extern" / "kmer-diversity-sieve" / "l1_pipeline_serial"
+from disassembler import cli, resolve
+from disassembler.cmd import sieve as sieve_cmd
+
+from sievebin import sieve_or_skip
+
 FIXTURE = Path(__file__).resolve().parent / "fixture_reconstructed.fasta"
-QUERY = Path(__file__).resolve().parent / "fixture_query.fasta"
 
 
-def ensure_sieve():
-    if SIEVE_BIN.exists():
-        return "ok"
-    if not (SIEVE_BIN.parent / "Makefile").is_file():
-        return "no-submodule"
-    print("[integration] building sieve (make serial)...")
-    subprocess.run(["make", "serial"], cwd=SIEVE_BIN.parent, capture_output=True, text=True)
-    return "ok" if SIEVE_BIN.exists() else "no-compiler"
+def write_fasta(path, records):
+    Path(path).write_text("".join(f">{h}\n{s}\n" for h, s in records))
 
 
-class TestReconstructSieveSeam(unittest.TestCase):
+def headers_of(path):
+    return [l[1:] for l in Path(path).read_text().splitlines() if l.startswith(">")]
 
-    @classmethod
-    def setUpClass(cls):
-        state = ensure_sieve()
-        if state == "no-submodule":
-            raise unittest.SkipTest(
-                f"extern/kmer-diversity-sieve is empty (run `git submodule update "
-                f"--init {SIEVE_BIN.parent.relative_to(REPO)}`)"
-            )
-        if state == "no-compiler":
-            raise unittest.SkipTest("sieve binary failed to build (no C compiler?)")
-        if not FIXTURE.is_file() or not QUERY.is_file():
-            raise unittest.SkipTest("fixtures missing")
-        try:
-            from disassembler.cmd import pipe_reconstruct  # noqa: F401
-        except ImportError as e:  # pragma: no cover
-            raise unittest.SkipTest(f"disassembler package not importable: {e}")
 
-    def setUp(self):
-        # Import inside setUp so the SkipTest above triggers before we touch the module.
-        from disassembler.cmd import msa as msa_cmd
-        from disassembler.cmd import pipe_reconstruct
-        self.msa_cmd = msa_cmd
-        self.pipe_reconstruct = pipe_reconstruct
-        self.work = Path(tempfile.mkdtemp())
+def quiet(fn, *a, **kw):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = fn(*a, **kw)
+    return rc, out.getvalue(), err.getvalue()
 
-        # A fake walker: writes the fixture as reconstructed.fasta into -o <dir>, honoring -f.
-        self.fake_walker = self.work / "fake_walker.sh"
-        self.fake_walker.write_text(
-            "#!/usr/bin/env bash\n"
-            # The composite checks the walker's version before running it.
-            'if [ "$1" = --version ]; then echo "logan-walker 0.1.1"; exit 0; fi\n'
-            "out=''; fasta=''\n"
-            'while [ $# -gt 0 ]; do case "$1" in\n'
-            '  -o) out="$2"; shift 2;; -f) fasta="$2"; shift 2;; *) shift;; esac; done\n'
-            f'cp "{FIXTURE}" "$fasta"\n'
-        )
-        self.fake_walker.chmod(0o755)
 
-        # Preflight in pipe_reconstruct.run checks that mafft and fasttree are on PATH.
-        # Satisfy that with stubs; the actual MSA/tree call is monkey-patched below and
-        # never runs the real binaries.
-        self.binstub = self.work / "bin"
-        self.binstub.mkdir()
-        for tool in ("mafft", "fasttree"):
-            (self.binstub / tool).write_text("#!/usr/bin/env bash\nexit 0\n")
-            (self.binstub / tool).chmod(0o755)
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{self.binstub}{os.pathsep}{self._old_path}"
-
-        # Monkey-patch msa.run to record its --input and skip real work.
-        self._real_msa_run = self.msa_cmd.run
-        self.stage2_input = None
-
-        def stub_msa_run(ns):
-            self.stage2_input = ns.input
-            Path(ns.out_aln).write_text(">stub\nACGT\n")
-            Path(ns.out_tree).write_text("(stub);\n")
-            return 0
-
-        self.msa_cmd.run = stub_msa_run
-
-    def tearDown(self):
-        self.msa_cmd.run = self._real_msa_run
-        os.environ["PATH"] = self._old_path
-        shutil.rmtree(self.work, ignore_errors=True)
-
-    def _make_ns(self, out_dir, **overrides):
-        # Parsed by the real `reconstruct` parser, so every option `run` reads exists with
-        # its real default. A hand-built namespace went stale each time an option changed
-        # (-q became repeatable, --msa-reference was added) and failed before the seam.
-        from disassembler.cli import build_parser
-        ns = build_parser().parse_args([
-            "reconstruct",
-            "-a", "STUBACC",
-            "-q", str(QUERY),
-            "-o", str(out_dir),
-            "--walker-bin", str(self.fake_walker),
-            "--sieve",
-            "--sieve-bin", str(SIEVE_BIN),
-            "--mafft-threads", "1",
-        ])
-        for k, v in overrides.items():
-            setattr(ns, k, v)
-        return ns
-
-    def test_on_sieve_stage2_receives_the_sieved_file(self):
-        out = self.work / "out"
-        ns = self._make_ns(out)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = self.pipe_reconstruct.run(ns)
-        stdout = buf.getvalue()
-
-        self.assertEqual(rc, 0, f"reconstruct exit code 0\n---\n{stdout}")
-        recon = out / "reconstructed.fasta"
-        sieved = out / "reconstructed.sieved.fasta"
-        self.assertTrue(recon.is_file(), "reconstructed.fasta written by (fake) stage 1")
-        self.assertTrue(sieved.is_file(), "reconstructed.sieved.fasta produced by sieve")
-        self.assertEqual(self.stage2_input, str(sieved),
-                         "stage 2 --input must be the sieved file, not the raw one")
-        n = sum(1 for l in sieved.open() if l.startswith(">"))
-        self.assertTrue(1 <= n < 33, f"sieve thinned 33 -> {n} (1 <= n < 33)")
-
-    def test_a_partly_errored_walker_still_builds_the_tree_and_still_fails(self):
-        """Walker exit 4: some accessions errored, others reconstructed.
-
-        The haplotypes it produced are real, so the remaining stages run on them, and the
-        composite then carries the walker's code to its own exit instead of reporting
-        success. Dying at stage 1 instead would discard a whole cohort's alignment and tree
-        because one accession in thousands hit a network error, which contradicts the
-        walker's own rule that one bad accession does not stop the run.
-        """
-        partial = self.work / "partial_walker.sh"
-        partial.write_text(self.fake_walker.read_text() + "exit 4\n")
-        partial.chmod(0o755)
-
-        out = self.work / "out-partial"
-        ns = self._make_ns(out, walker_bin=str(partial))
-        buf, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
-            rc = self.pipe_reconstruct.run(ns)
-        stdout, stderr = buf.getvalue(), err.getvalue()
-
-        self.assertEqual(rc, 4, f"the walker's code must reach the composite's exit\n{stdout}")
-        self.assertIsNotNone(self.stage2_input, f"the MSA stage must still run\n{stdout}")
-        self.assertTrue((out / "reconstructed.fasta").is_file(), stdout)
-        self.assertIn("skipped.tsv", stderr)
-
-    def test_a_walker_that_failed_outright_stops_the_run_and_keeps_its_code(self):
-        """Only exit 4 is carried past stage 1; the rest stop, with their own code.
-
-        The walker's 3 ("no accession worked at all") and 1 ("nothing was reconstructed")
-        say different things, and 127 says the binary was not found. `_die` used to report
-        every one of them as 1, so a caller learned only that something went wrong.
-        """
-        for code in (1, 3, 127):
-            with self.subTest(code=code):
-                dead = self.work / f"dead_walker_{code}.sh"
-                dead.write_text(self.fake_walker.read_text() + f"exit {code}\n")
-                dead.chmod(0o755)
-                self.stage2_input = None
-                out = self.work / f"out-dead-{code}"
-                ns = self._make_ns(out, walker_bin=str(dead))
-                buf, err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
-                    rc = self.pipe_reconstruct.run(ns)
-                self.assertEqual(rc, code, buf.getvalue())
-                self.assertIsNone(self.stage2_input, "stage 2 must not run")
-                self.assertIn("failed (exit", err.getvalue())
-
-    def test_a_stage_that_died_on_a_signal_is_reported_as_one_not_as_a_masked_byte(self):
-        """A non-positive code means the stage did not normalise a signal death.
-
-        Passing it on would let the shell mask it to an unrelated byte (the `-4` read as
-        252), so it becomes 1, which is at least true.
-        """
-        self.assertEqual(self.pipe_reconstruct._stage_code(-4), 1)
-        self.assertEqual(self.pipe_reconstruct._stage_code(0), 1)
-        self.assertEqual(self.pipe_reconstruct._stage_code(3), 3)
-
-    def test_sieve_sketch_reaches_the_binary_cli(self):
-        out = self.work / "out_sketch"
-        ns = self._make_ns(out, sieve_sketch=128)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = self.pipe_reconstruct.run(ns)
-        stdout = buf.getvalue()
-        self.assertEqual(rc, 0, f"reconstruct exit code 0\n---\n{stdout}")
-        self.assertIn("--sketch 128", stdout,
-                      "--sieve-sketch forwards --sketch 128 to the sieve binary CLI")
-        self.assertIn("sketch=128", stdout,
-                      "--sieve-sketch echoed in the sieve summary log line")
-
-    def test_off_sieve_stage2_receives_the_raw_reconstruction(self):
-        out = self.work / "out_off"
-        ns = self._make_ns(out, sieve=False)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = self.pipe_reconstruct.run(ns)
-        stdout = buf.getvalue()
-        self.assertEqual(rc, 0, f"reconstruct exit code 0\n---\n{stdout}")
-        self.assertEqual(self.stage2_input, str(out / "reconstructed.fasta"),
-                         "off-path: stage 2 --input is the raw reconstructed.fasta")
-
-
-def _write(path: Path, records):
-    with path.open("w") as fh:
-        for h, s in records:
-            fh.write(f">{h}\n{s}\n")
-
-
-def _count(path: Path) -> int:
-    return sum(1 for l in path.open() if l.startswith(">")) if path.is_file() else 0
-
-
-def _gapped(seq: str, frac: float) -> str:
-    """`seq` with its last `frac` of positions turned to '-' (a reference-grid partial)."""
-    n = int(len(seq) * frac)
-    return seq[:len(seq) - n] + "-" * n
-
-
-class TestSieveRun(unittest.TestCase):
-    """`sieve_run` against the real binary: deduplication and the completeness gate."""
-
-    @classmethod
-    def setUpClass(cls):
-        state = ensure_sieve()
-        if state != "ok":
-            raise unittest.SkipTest(f"sieve binary unavailable ({state})")
-        from disassembler.cmd import sieve as sieve_cmd
-        cls.sieve = sieve_cmd
-        cls.fixture = []
-        header = None
-        for line in FIXTURE.read_text().splitlines():
-            if line.startswith(">"):
-                header = line[1:].split()[0]
-            else:
-                cls.fixture.append((header, line.strip()))
-
-    def setUp(self):
-        self.work = Path(tempfile.mkdtemp())
-
-    def tearDown(self):
-        shutil.rmtree(self.work, ignore_errors=True)
-
-    def _run(self, records, **kw):
-        src = self.work / "in.fasta"
-        out = self.work / "out.fasta"
-        _write(src, records)
-        kw.setdefault("min_len", 100)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
-            rc = self.sieve.sieve_run(src, out, sieve_bin=str(SIEVE_BIN), **kw)
-        return rc, _count(out), buf.getvalue()
-
-    def test_duplicates_past_the_warmup_do_not_reject_new_lineages(self):
-        # 2100 copies of four sequences, then 20 that each differ from them at ~30 sites.
-        # Every copy adds a zero to the binary's singleton-count statistics, so once its
-        # 2000-record warmup is over each new lineage looks like an outlier and is
-        # rejected as an error. Deduplicated, the cohort is 24 records and all survive.
-        import random
-        rng = random.Random(7)
-        base = "".join(rng.choice("ACGT") for _ in range(900))
-
-        def mutate(n):
-            s = list(base)
-            for p in rng.sample(range(len(s)), n):
-                s[p] = rng.choice([b for b in "ACGT" if b != s[p]])
-            return "".join(s)
-
-        common = [mutate(3) for _ in range(4)]
-        records = [(f"dup{i}", common[i % 4]) for i in range(2100)]
-        records += [(f"new{j}", mutate(30)) for j in range(20)]
-
-        raw = self.work / "raw.fasta"
-        _write(raw, records)
-        subprocess.run([str(SIEVE_BIN), "--input", str(raw), "--min-len", "850",
-                        "--max-n-frac", "0.05", "--threshold", "0.005", "--warmup", "2000",
-                        "--sketch", "256", "--emit-promoted", str(self.work / "raw")],
-                       capture_output=True, check=True)
-        self.assertLess(_count(self.work / "raw.rank0.fasta"), 24,
-                        "premise: on the raw cohort the binary rejects new lineages")
-
-        rc, n, log = self._run(records, min_len=850)
-        self.assertEqual(rc, 0, log)
-        self.assertIn("dedup: 2120 -> 24 records", log)
-        self.assertEqual(n, 24, "all four common and all 20 new sequences are promoted")
-
-    def test_a_gzipped_input_gives_the_same_output(self):
-        import gzip
-        rc, n_plain, log = self._run(self.fixture)
-        self.assertEqual(rc, 0, log)
-        plain = (self.work / "out.fasta").read_text()
-        src = self.work / "in.dat"
-        src.write_bytes(gzip.compress("".join(f">{h}\n{s}\n" for h, s in self.fixture).encode()))
-        out = self.work / "out_gz.fasta"
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
-            rc = self.sieve.sieve_run(src, out, min_len=100, sieve_bin=str(SIEVE_BIN))
-        self.assertEqual(rc, 0, buf.getvalue())
-        self.assertEqual(out.read_text(), plain)
-
-    def test_only_the_output_is_left_behind(self):
-        # The binary's out.rank*.fasta shards used to stay beside out.fasta, a second copy
-        # of every promoted record.
-        rc, n, log = self._run(self.fixture)
-        self.assertEqual(rc, 0, log)
-        self.assertGreater(n, 0)
-        # out.summary.json joined these in 0.2.0; the shards and the deduped temporary
-        # copy must still be gone.
-        self.assertEqual(sorted(p.name for p in self.work.iterdir()),
-                         ["in.fasta", "out.fasta", "out.summary.json"])
-
-    def test_duplicates_keep_the_first_copy(self):
-        seq = self.fixture[0][1]
-        rc, n, log = self._run([("first", seq), ("second", seq)])
-        self.assertEqual((rc, n), (0, 1), log)
-        self.assertIn(">first", (self.work / "out.fasta").read_text())
-
-    def test_gapped_rows_fail_the_default_gate_and_pass_a_raised_one(self):
-        rows = [(h, _gapped(s, 0.20)) for h, s in self.fixture]
-        rc, n, log = self._run(rows)
-        self.assertEqual((rc, n), (1, 0), log)
-        self.assertIn("completeness gate drops 33 of 33: 0 shorter than 100 nt (--min-len), "
-                      "33 with more than 5% gaps", log)
-
-        rc, n, log = self._run(rows, max_gap_frac=0.25)
-        self.assertEqual(rc, 0, log)
-        self.assertGreaterEqual(n, 1)
-        self.assertIn("--max-n-frac 0.25", log)
-        self.assertNotIn("completeness gate drops", log)
-
-    def test_completeness_failures_agrees_with_the_binary(self):
-        s = self.fixture[0][1]
-        records = [
-            ("full", s),
-            ("short", s[:1000]),
-            ("gap10", _gapped(self.fixture[1][1], 0.10)),
-            ("gap04", _gapped(self.fixture[2][1], 0.04)),
-            ("n10", "N" * 274 + self.fixture[3][1][274:]),
-            ("lower", self.fixture[4][1].lower()),
-        ]
-        src = self.work / "mixed.fasta"
-        _write(src, records)
-        short, gappy = self.sieve.completeness_failures(src, 2000, 0.05)
-        self.assertEqual((short, gappy), (1, 2))
-        out = subprocess.run([str(SIEVE_BIN), "--input", str(src), "--min-len", "2000",
-                              "--max-n-frac", "0.05", "--emit-promoted",
-                              str(self.work / "mixed")],
-                             capture_output=True, text=True, check=True).stdout
-        self.assertRegex(out, r"LOW-QUAL \(partial\) : 3 ")
-
-
-class TestAutoMinLen(unittest.TestCase):
-    """The auto --min-len is 95% of the shortest reference record, not of record 1."""
-
-    def test_sized_on_the_shortest_record(self):
-        from disassembler.cmd import sieve as sieve_cmd
-        with tempfile.TemporaryDirectory() as d:
-            ref = Path(d) / "panel.fasta"
-            ref.write_text(">long\n" + "A" * 1000 + "\n>short\n" + "C" * 400 + "\n" + "C" * 400 + "\n")
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                self.assertEqual(sieve_cmd.auto_min_len(ref), 760)
-            self.assertIn("2 records; sizing --min-len on the shortest (short, 800 nt)",
-                          buf.getvalue())
-            ref.write_text(">only\n" + "A" * 1000 + "\n")
-            self.assertEqual(sieve_cmd.auto_min_len(ref), 950)
-            import gzip
-            ref.write_bytes(gzip.compress(b">only\n" + b"A" * 1000 + b"\n"))
-            self.assertEqual(sieve_cmd.auto_min_len(ref), 950)
-            ref.write_text(">empty\n")
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.assertIsNone(sieve_cmd.auto_min_len(ref))
-
-
-class TestFromLexicmapGates(unittest.TestCase):
-    """from-lexicmap derives the sieve's gap limit and the MSA gate from its cohort gate.
-
-    Every stage is stubbed: the tiler writes a two-row cohort, and the sieve and MSA record
-    the values they were given.
-    """
-
-    def setUp(self):
-        from disassembler.cmd import tiler as tiler_cmd
-        from disassembler.cmd import msa as msa_cmd
-        from disassembler.cmd import pipe_from_lexicmap
-        from disassembler.cmd import sieve as sieve_cmd
-        self.mods = (tiler_cmd, msa_cmd, sieve_cmd)
-        self.real = (tiler_cmd.run, msa_cmd.run, sieve_cmd.sieve_run)
-        self.pipe = pipe_from_lexicmap
-        self.work = Path(tempfile.mkdtemp())
-        self.seen = {}
-
-        # Gap-free by default, so these tests see the gates the COHORT GATE derives.
-        # The derived values have a floor at the cohort's own worst row, which a
-        # fixture full of gaps would hide; `self.rows` lets one test exercise that floor.
-        self.rows = [("a", "ACGTAC"), ("b", "ACGTAG")]
-
-        def fake_tiler(ns):
-            for name in ("clean", "clean_expanded"):
-                _write(Path(f"{ns.out_prefix}.{name}.accessions.fasta"), self.rows)
-            return 0
-
-        def fake_sieve(src, dst, **kw):
-            self.seen["sieve_input"] = Path(src).name
-            self.seen["max_gap_frac"] = kw["max_gap_frac"]
-            Path(dst).write_text(Path(src).read_text())
-            return 0
-
-        def fake_msa(ns):
-            self.seen["msa_min_cov"] = ns.msa_min_cov
-            return 0
-
-        tiler_cmd.run, msa_cmd.run, sieve_cmd.sieve_run = fake_tiler, fake_msa, fake_sieve
-
-    def tearDown(self):
-        tiler_cmd, msa_cmd, sieve_cmd = self.mods
-        tiler_cmd.run, msa_cmd.run, sieve_cmd.sieve_run = self.real
-        shutil.rmtree(self.work, ignore_errors=True)
-
-    def _run(self, *extra):
-        from disassembler.cli import build_parser
-        ns = build_parser().parse_args([
-            "from-lexicmap", "-q", str(QUERY), "-f", str(QUERY),
-            "-o", str(self.work / "out"), "--sieve", "--sieve-bin", sys.executable, *extra,
-        ])
-        with contextlib.redirect_stdout(io.StringIO()):
-            rc = self.pipe.run(ns)
-        self.assertEqual(rc, 0)
-        return self.seen
-
-    def test_default_cohort(self):
-        seen = self._run()
-        self.assertEqual(seen["sieve_input"], "tiler.clean.accessions.fasta")
-        self.assertEqual((seen["max_gap_frac"], seen["msa_min_cov"]), (0.25, 0.70))
-
-    def test_full_length_cohort(self):
-        seen = self._run("--require-full-length")
-        self.assertEqual((seen["max_gap_frac"], seen["msa_min_cov"]), (0.05, 0.70))
-
-    def test_partials_cohort(self):
-        seen = self._run("--include-partials")
-        self.assertEqual(seen["sieve_input"], "tiler.clean_expanded.accessions.fasta")
-        self.assertEqual((seen["max_gap_frac"], seen["msa_min_cov"]), (0.55, 0.45))
-
-    def test_lower_min_cov_moves_both_gates(self):
-        seen = self._run("--min-cov", "0.6", "--min-cov-partial", "0.5")
-        self.assertEqual((seen["max_gap_frac"], seen["msa_min_cov"]), (0.45, 0.55))
-
-    def test_explicit_values_win(self):
-        seen = self._run("--sieve-max-gap-frac", "0.1", "--msa-min-cov", "0.9")
-        self.assertEqual((seen["max_gap_frac"], seen["msa_min_cov"]), (0.1, 0.9))
-
-    def test_a_long_deletion_the_tiler_admitted_is_not_dropped_by_the_derived_gates(self):
-        """The tiler counts a trusted deletion as covered with no limit and leaves
-        `-` in the row. The derived allowance was a flat 5% over the gate, so a clean,
-        full-length row whose in-frame deletion exceeded 5% of the reference was dropped
-        by the sieve's completeness gate, with exit 0 and a line that reads as thinning.
-        Both this module's docstring and `docs/tiler.md` promised the opposite.
-        """
-        # Two thirds of this row is a deletion the tiler trusted: far past the 5% margin.
-        self.rows = [("a", "ACGTACGTAC"), ("deleted", "ACG-------")]
-        seen = self._run("--require-full-length")
-        self.assertGreaterEqual(
-            seen["max_gap_frac"], 0.7,
-            "the sieve must not be told to drop the worst row in the cohort")
-        self.assertLessEqual(
-            seen["msa_min_cov"], 0.3,
-            "nor must the MSA gate ask for more ACGT than that row has")
-
-    def test_the_floor_only_ever_loosens_the_derived_gates(self):
-        """A cohort whose rows are cleaner than the gate expects leaves the derived
-        values where the gate put them: the floor is a floor, not a recalculation."""
-        self.rows = [("a", "ACGTAC"), ("b", "ACGTAG")]
-        seen = self._run()
-        self.assertEqual((seen["max_gap_frac"], seen["msa_min_cov"]), (0.25, 0.70))
-
-
-class TestSieveAdmissionAndHeaders(unittest.TestCase):
-    """The admission gate, the neutral ids and the header round-trip, against the real binary."""
-
-    @classmethod
-    def setUpClass(cls):
-        state = ensure_sieve()
-        if state != "ok":
-            raise unittest.SkipTest(f"sieve binary unavailable ({state})")
-        from disassembler.cmd import sieve as sieve_cmd
-        cls.sieve = sieve_cmd
-
+class Work(unittest.TestCase):
     def setUp(self):
         self.work = Path(tempfile.mkdtemp())
         self.rng = random.Random(11)
         self.base = "".join(self.rng.choice("ACGT") for _ in range(1500))
-        # One SNV in 1,500 nt changes about 1% of the 15-mers, which is over the 0.5%
-        # default threshold, so a long base is needed where near-duplicates are the point.
         self.long_base = "".join(self.rng.choice("ACGT") for _ in range(30000))
 
     def tearDown(self):
@@ -531,220 +53,406 @@ class TestSieveAdmissionAndHeaders(unittest.TestCase):
             s[pos] = self.rng.choice([b for b in "ACGT" if b != s[pos]])
         return "".join(s)
 
-    def run_sieve(self, records, out_name="out.fasta", src_bytes=None, **kw):
-        src = self.work / "in.fasta"
-        out = self.work / out_name
-        if src_bytes is not None:
-            src.write_bytes(src_bytes)
+
+class TestReferenceRow(unittest.TestCase):
+    def test_the_rows_tile_and_walk_write_are_recognised(self):
+        for h in (">REFERENCE_erg11 len=1575 count=7498 type=reference\n",
+                  ">REFERENCE_erg11 len=1575 type=reference\n",
+                  ">REFERENCE_a|b.1 len=9 count=0 type=reference"):
+            self.assertTrue(sieve_cmd.is_reference_row(h), h)
+
+    def test_nothing_else_is(self):
+        for h in (">haplotype_00001 count=76 freq=0.01014 tag=WT\n",
+                  ">REFERENCE_erg11 len=1575\n",
+                  ">erg11 type=reference\n",
+                  ">REFERENCE_erg11 len=1575 type=referenced\n",
+                  ">SRR1 cov=1.0000 pid=99.90 status=CLEAN_FULL_LENGTH\n"):
+            self.assertFalse(sieve_cmd.is_reference_row(h), h)
+
+
+class TestStageInput(Work):
+    def stage(self, text=None, data=None):
+        src, dst = self.work / "in.dat", self.work / "staged.fasta"
+        if data is not None:
+            src.write_bytes(data)
         else:
-            _write(src, records)
-        kw.setdefault("min_len", 1000)
-        buf, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
-            rc = self.sieve.sieve_run(src, out, sieve_bin=str(SIEVE_BIN), **kw)
-        return rc, out, buf.getvalue(), err.getvalue()
+            src.write_text(text)
+        return sieve_cmd.stage_input(src, dst), dst
 
-    @staticmethod
-    def headers_of(path):
-        return [l[1:] for l in path.read_text().splitlines() if l.startswith(">")] \
-            if path.is_file() else []
+    def test_a_leading_reference_row_is_withheld_and_kept_verbatim(self):
+        (n, n_empty, ref), dst = self.stage(
+            ">REFERENCE_g len=8 count=2 type=reference\nACGT\nacgt\n>h1 count=2\nACGTACGT\n")
+        self.assertEqual((n, n_empty), (1, 0))
+        self.assertEqual(ref, [">REFERENCE_g len=8 count=2 type=reference\n", "ACGT\n", "acgt\n"])
+        self.assertEqual(dst.read_text(), ">h1 count=2\nACGTACGT\n")
 
-    def test_a_late_divergent_lineage_survives_a_large_unique_cohort(self):
-        # 2,100 unique haplotypes, then one 45 SNVs (3%) away. With the binary's admission
-        # gate armed, a record past the warmup that looks like an outlier is never sketched,
-        # promoted or added to the k-mer table, so the rest of its clade goes with it and the
-        # lineage vanishes from the MSA and tree at exit 0.
-        #
-        # The band is `mean + 5*sd + 0.5` over the running singleton counts, and record 1
-        # contributes about 1,486 novel k-mers against every later record's ~30, so its
-        # width is a property of the FILE rather than of the biology: there is no divergence
-        # a user can stay under, and it is the genuinely novel lineages that are dropped.
-        cohort = [(f"u{i}", self.mutate(self.base, 2)) for i in range(2100)]
-        divergent = ("late_lineage", self.mutate(self.base, 45))   # 45/1500 = 3%
-        rc, out, log, _err = self.run_sieve(cohort + [divergent])
+    def test_a_reference_row_further_down_is_an_ordinary_record(self):
+        (n, _e, ref), dst = self.stage(
+            ">h1\nACGT\n>REFERENCE_g len=4 type=reference\nACGT\n")
+        self.assertEqual((n, ref), (2, None))
+        self.assertIn("REFERENCE_g", dst.read_text())
+
+    def test_bom_crlf_and_inner_whitespace_are_normalised(self):
+        (n, _e, _r), dst = self.stage(data=b"\xef\xbb\xbf>r0 desc\r\nACGT  \r\nAC GT\r\n")
+        self.assertEqual(n, 1)
+        self.assertEqual(dst.read_text(), ">r0 desc\nACGT\nACGT\n")
+
+    def test_gzip_is_read_by_content(self):
+        (n, _e, _r), dst = self.stage(data=gzip.compress(b">r0\nACGT\n"))
+        self.assertEqual((n, dst.read_text()), (1, ">r0\nACGT\n"))
+
+    def test_text_before_the_first_header_is_refused(self):
+        with self.assertRaises(ValueError) as cm:
+            self.stage("; a comment\n>r0\nACGT\n")
+        self.assertIn("text before the first", str(cm.exception))
+
+    def test_records_without_sequence_are_counted(self):
+        (n, n_empty, _r), _dst = self.stage(">a\nACGT\n>e1\n>b\nACGT\n>e2\n")
+        self.assertEqual((n, n_empty), (4, 2))
+
+
+class TestMonthOf(unittest.TestCase):
+    """The wrapper's count of dated headers reads a header the way the binary does."""
+
+    def test_the_field_after_the_first_bar_when_it_opens_with_a_date(self):
+        self.assertEqual(sieve_cmd.month_of(">hCoV-19/x|2021-03-15|Europe\n"), "2021-03")
+        self.assertEqual(sieve_cmd.month_of(">s1|2021-12 desc"), "2021-12")
+
+    def test_anything_else_is_undated(self):
+        for header in (">SRR1 len=90", ">a|b|2021-03-15", ">s|2021-13-01", ">s|2021-3-15",
+                       ">s|21-03-15", ">s 2021-03-15", ">s|"):
+            with self.subTest(header=header):
+                self.assertIsNone(sieve_cmd.month_of(header))
+
+
+class TestVersionFloor(Work):
+    def fake(self, body):
+        p = self.work / "fake_sieve"
+        p.write_text("#!/bin/sh\n" + body)
+        p.chmod(0o755)
+        return str(p)
+
+    def run_with(self, binary):
+        src = self.work / "in.fasta"
+        write_fasta(src, [("r0", self.base)])
+        return quiet(sieve_cmd.sieve_run, src, self.work / "out.fasta", sieve_bin=binary)
+
+    def test_a_binary_that_does_not_answer_version_is_too_old(self):
+        # What 0.2.0 does: it ignores the flag and complains about --input.
+        rc, _out, err = self.run_with(self.fake('echo "--input required" >&2; exit 1\n'))
+        self.assertEqual(rc, 127)
+        self.assertIn("does not answer --version", err)
+        self.assertFalse((self.work / "out.fasta").exists())
+
+    def test_an_older_version_is_named(self):
+        rc, _out, err = self.run_with(self.fake('echo "kmer-diversity-sieve 0.2.9"\n'))
+        self.assertEqual(rc, 127)
+        self.assertIn("0.2.9", err)
+        self.assertIn(".".join(map(str, resolve.MIN_SIEVE_VERSION)), err)
+
+    def test_a_missing_binary_is_127(self):
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(self.work)
+        saved = os.environ.pop("DISASSEMBLER_SIEVE_BIN", None)
+        real = resolve._repo_root
+        resolve._repo_root = lambda: self.work
+        try:
+            rc, _out, err = self.run_with(str(self.work / "absent"))
+        finally:
+            resolve._repo_root = real
+            os.environ["PATH"] = old
+            if saved is not None:
+                os.environ["DISASSEMBLER_SIEVE_BIN"] = saved
+        self.assertEqual(rc, 127)
+        self.assertIn("l1_pipeline_serial not found", err)
+
+    def test_a_binary_killed_by_a_signal_is_named(self):
+        killer = self.fake('[ "$1" = --version ] && { echo "kmer-diversity-sieve 9.9.9"; '
+                           'exit 0; }\nkill -ILL $$\n')
+        rc, _out, err = self.run_with(killer)
+        self.assertEqual(rc, 128 + 4)
+        self.assertIn("SIGILL", err)
+        self.assertIn("-march=native", err)
+
+
+class WithBinary(Work):
+    @classmethod
+    def setUpClass(cls):
+        cls.bin = sieve_or_skip()
+
+    def run_sieve(self, records=None, out_name="out.fasta", src_bytes=None, src=None, **kw):
+        if src is None:
+            src = self.work / "in.fasta"
+            if src_bytes is not None:
+                src.write_bytes(src_bytes)
+            else:
+                write_fasta(src, records)
+        out = self.work / out_name
+        rc, log, err = quiet(sieve_cmd.sieve_run, src, out, sieve_bin=self.bin, **kw)
+        return rc, out, log, err
+
+    def summary(self, out):
+        return json.loads(out.with_suffix(".summary.json").read_text())
+
+
+class TestSieveRun(WithBinary):
+    def test_the_fixture_is_thinned_and_headers_come_back_whole(self):
+        rc, out, log, _e = self.run_sieve(src=FIXTURE)
         self.assertEqual(rc, 0, log)
-        self.assertIn("late_lineage", self.headers_of(out),
-                      "a divergent lineage after record 2,000 must still be promoted")
-        m = self.sieve._REJECT_RE.search(log)
-        self.assertIsNotNone(m, log)
-        self.assertEqual(m.group(1), "0", "nothing may be rejected on admission")
+        kept, given = headers_of(out), headers_of(FIXTURE)
+        self.assertTrue(1 <= len(kept) < len(given), (len(kept), len(given)))
+        self.assertTrue(set(kept) <= set(given))
+        self.assertEqual(kept, [h for h in given if h in set(kept)], "input order is kept")
 
-    def test_the_same_lineage_first_was_always_kept(self):
-        # The control that made this order-dependent: placed first, it survived even before.
-        cohort = [(f"u{i}", self.mutate(self.base, 2)) for i in range(2100)]
-        divergent = ("early_lineage", self.mutate(self.base, 45))
-        rc, out, log, _err = self.run_sieve([divergent] + cohort)
+    def test_the_summary_is_schema_3_and_holds_counts_only(self):
+        rc, out, _log, _e = self.run_sieve(src=FIXTURE)
+        s = self.summary(out)
+        self.assertEqual(list(s), ["schema", "tool", "inputs", "settings", "run", "discards",
+                                   "cohort"])
+        self.assertEqual(s["schema"], 3)
+        self.assertEqual(s["settings"], {"threshold": 0.005, "sketch": 256, "min_len": None,
+                                         "max_gap_frac": None, "month_partition": False,
+                                         "dedup": True})
+        self.assertEqual((s["cohort"]["dated"], s["cohort"]["months"]), (None, None))
+        self.assertEqual(s["tool"]["external"][0]["name"], "kmer-diversity-sieve")
+        self.assertRegex(s["tool"]["external"][0]["version"], r"^\d+\.\d+\.\d+$")
+        c = s["cohort"]
+        self.assertEqual(c["n_in"], len(headers_of(FIXTURE)))
+        self.assertEqual(c["n_promoted"], len(headers_of(out)))
+        self.assertFalse(c["reference_row"])
+        self.assertEqual(s["run"]["exit_code"], 0)
+        self.assertLess(out.with_suffix(".summary.json").stat().st_size, 4096)
+
+    def test_only_the_output_and_its_summary_are_left_behind(self):
+        rc, out, log, _e = self.run_sieve(src=FIXTURE)
         self.assertEqual(rc, 0, log)
-        self.assertIn("early_lineage", self.headers_of(out))
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()),
+                         ["out.fasta", "out.summary.json"])
+
+    def test_a_gzipped_input_gives_the_same_output(self):
+        gz = self.work / "in.dat"
+        gz.write_bytes(gzip.compress(FIXTURE.read_bytes()))
+        _rc, plain, _l, _e = self.run_sieve(src=FIXTURE, out_name="plain.fasta")
+        rc, zipped, log, _e = self.run_sieve(src=gz, out_name="zipped.fasta")
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(zipped.read_text(), plain.read_text())
+
+    def test_exact_duplicates_keep_the_first_copy(self):
+        a, b = self.mutate(self.base, 40), self.mutate(self.base, 40)
+        rc, out, log, _e = self.run_sieve([("first", a), ("other", b), ("copy", a.lower())])
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), ["first", "other"])
+        self.assertEqual(self.summary(out)["discards"]["records"]["exact_duplicates"], 1)
+
+    def test_no_gate_applies_unless_asked(self):
+        # Half-gapped rows, as a partial tiler row is, and a short one.
+        gappy = [(f"g{i}", self.mutate(self.base, 60)[:750] + "-" * 750) for i in range(3)]
+        short = [("short", self.mutate(self.base, 60)[:400])]
+        rc, out, log, _e = self.run_sieve(gappy + short)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(len(headers_of(out)), 4)
+        rc, out, log, _e = self.run_sieve(gappy + short, out_name="gap.fasta",
+                                          max_gap_frac=0.05)
+        self.assertEqual(headers_of(out), ["short"])
+        rc, out, log, _e = self.run_sieve(gappy + short, out_name="len.fasta", min_len=1000)
+        self.assertEqual(sorted(headers_of(out)), ["g0", "g1", "g2"])
+        self.assertEqual(self.summary(out)["discards"]["records"]["failed_gates"], 1)
 
     def test_dated_headers_do_not_partition_novelty(self):
-        # The binary folds a month parsed from `|YYYY-MM` into every LSH band key, so
-        # a record was compared only with promoted records of the same month. Six copies of
-        # one sequence, one SNV apart, in six different months, all survived.
         seqs = [self.mutate(self.long_base, 1) for _ in range(6)]
         dated = [(f"s{i}|2021-{i+1:02d}-15 desc", s) for i, s in enumerate(seqs)]
-        plain = [(f"s{i}", s) for i, s in enumerate(seqs)]
-        rc_d, out_d, log_d, _e = self.run_sieve(dated, out_name="dated.fasta")
-        rc_p, out_p, _log, _e = self.run_sieve(plain, out_name="plain.fasta")
-        self.assertEqual((rc_d, rc_p), (0, 0), log_d)
-        self.assertEqual(len(self.headers_of(out_d)), len(self.headers_of(out_p)),
-                         "the header date must not decide what is novel")
-        self.assertEqual(self.headers_of(out_d), ["s0|2021-01-15 desc"],
-                         "and the original header comes back intact")
+        rc, out, log, _e = self.run_sieve(dated)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), ["s0|2021-01-15 desc"])
+
+    def test_month_partition_judges_novelty_within_each_month(self):
+        seqs = [self.mutate(self.long_base, 1) for _ in range(6)]
+        dated = [(f"s{i}|2021-{i // 2 + 1:02d}-15 desc", s) for i, s in enumerate(seqs)]
+        rc, out, log, _e = self.run_sieve(dated + [("undated", self.mutate(self.long_base, 1))],
+                                          month_partition=True)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), ["s0|2021-01-15 desc", "s2|2021-02-15 desc",
+                                           "s4|2021-03-15 desc", "undated"])
+        self.assertIn("--month-partition: 6 of 7 records carry a month, 3 in all; the other 1 "
+                      "share one bucket.", log)
+        self.assertNotIn("--no-month-partition", log)
+        s = self.summary(out)
+        self.assertTrue(s["settings"]["month_partition"])
+        self.assertEqual((s["cohort"]["dated"], s["cohort"]["months"]), (6, 3))
+
+    def test_a_copy_in_another_month_survives_only_without_dedup(self):
+        a = self.mutate(self.long_base, 1)
+        copies = [("jan|2021-01-03", a), ("jan2|2021-01-20", a), ("feb|2021-02-03", a)]
+        rc, out, log, _e = self.run_sieve(copies, month_partition=True)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), ["jan|2021-01-03"])
+        self.assertEqual(self.summary(out)["discards"]["records"]["exact_duplicates"], 2)
+
+        rc, out, log, _e = self.run_sieve(copies, out_name="kept.fasta", month_partition=True,
+                                          dedup=False)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), ["jan|2021-01-03", "feb|2021-02-03"])
+        s = self.summary(out)
+        self.assertFalse(s["settings"]["dedup"])
+        self.assertIsNone(s["discards"]["records"]["exact_duplicates"])
+        self.assertIsNone(s["cohort"]["n_unique"])
+        self.assertNotIn("exact duplicates", log)
+
+    def test_no_dedup_alone_changes_only_the_accounting(self):
+        _rc, plain, _l, _e = self.run_sieve(src=FIXTURE, out_name="plain.fasta")
+        rc, out, log, _e = self.run_sieve(src=FIXTURE, dedup=False)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(out.read_text(), plain.read_text())
+        self.assertIsNone(self.summary(out)["discards"]["records"]["exact_duplicates"])
+        self.assertIsNotNone(self.summary(plain)["discards"]["records"]["exact_duplicates"])
+
+    def test_month_partition_on_undated_headers_says_it_changes_nothing(self):
+        _rc, plain, _l, _e = self.run_sieve(src=FIXTURE, out_name="plain.fasta")
+        rc, out, log, err = self.run_sieve(src=FIXTURE, month_partition=True)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(out.read_text(), plain.read_text())
+        self.assertIn("[warn] --month-partition: no header carries a month", err)
+        s = self.summary(out)
+        self.assertEqual((s["cohort"]["dated"], s["cohort"]["months"]), (0, 0))
 
     def test_a_long_header_survives_intact(self):
-        # The binary keys its emit set on the first 255 characters of the header and
-        # writes that truncated copy out, so a from-lexicmap header with a long `indels=`
-        # list lost its tail.
         long_hdr = "acc1 " + "indels=" + ",".join(f"{i}_{i+1}insA" for i in range(40))
         self.assertGreater(len(long_hdr), 255)
         rc, out, log, _e = self.run_sieve([(long_hdr, self.base)])
         self.assertEqual(rc, 0, log)
-        self.assertEqual(self.headers_of(out), [long_hdr])
+        self.assertEqual(headers_of(out), [long_hdr])
 
     def test_two_records_sharing_a_header_are_not_over_emitted(self):
-        # Only one was promoted, but the binary emitted every record whose truncated
-        # header matched, so `PROMOTED 3` came out as `4 -> 4`.
-        a, b = self.mutate(self.long_base, 1), self.mutate(self.long_base, 8000)
-        rc, out, log, _e = self.run_sieve([("same", a), ("same", b)])
+        a = self.mutate(self.long_base, 1)
+        rc, out, log, _e = self.run_sieve([("same", a), ("same", self.mutate(a, 1))])
         self.assertEqual(rc, 0, log)
-        self.assertEqual(len(self.headers_of(out)), 2, "two distinct sequences, two records")
-        a2 = self.mutate(a, 1)   # one SNV in 30 kb: a near-duplicate at tau=0.005
-        rc, out, log, _e = self.run_sieve([("same", a), ("same", a2)],
-                                          out_name="near.fasta")
+        self.assertEqual(headers_of(out), ["same"])
+
+    def test_glob_characters_and_sibling_files_are_safe(self):
+        (self.work / "out.rank0.fasta").write_text(">keep\nACGT\n")
+        records = [(f"r{i}", self.mutate(self.base, 40)) for i in range(5)]
+        rc, out, log, _e = self.run_sieve(records, out_name="cohort[v2].fasta")
         self.assertEqual(rc, 0, log)
-        self.assertEqual(len(self.headers_of(out)), 1,
-                         "one promoted means one emitted, whatever the headers say")
-
-    def test_a_byte_order_mark_does_not_drop_the_first_record(self):
-        # The BOM survived decoding, so the first header failed `startswith(">")` and
-        # its lines were dropped while `header is None`: the record vanished and was not
-        # even counted in n_in.
-        records = [(f"r{i}", self.mutate(self.base, 2)) for i in range(5)]
-        body = "".join(f">{h}\n{s}\n" for h, s in records)
-        rc, out, log, _e = self.run_sieve(None, src_bytes=b"\xef\xbb\xbf" + body.encode())
-        self.assertEqual(rc, 0, log)
-        self.assertIn("dedup: 5 -> 5", log)
-        self.assertIn("r0", self.headers_of(out))
-
-    def test_trailing_whitespace_does_not_count_as_bad_bases(self):
-        # The binary strips only \n and \r and counts every other byte as an N,
-        # while the wrapper's own predictor stripped all whitespace, so records at 4% N were
-        # dropped by the completeness gate with no "completeness gate drops" line and the
-        # loss read as thinning.
-        records = [(f"r{i}", self.mutate(self.base, 2)) for i in range(5)]
-        wrapped = "".join(
-            ">" + h + "\n" + "".join(f"{s[i:i+60]}   \n" for i in range(0, len(s), 60))
-            for h, s in records)
-        rc, out, log, _e = self.run_sieve(None, src_bytes=wrapped.encode(),
-                                          max_gap_frac=0.05)
-        clean_rc, clean_out, _l, _e = self.run_sieve(records, out_name="clean.fasta",
-                                                     max_gap_frac=0.05)
-        self.assertEqual((rc, clean_rc), (0, 0), log)
-        self.assertEqual(len(self.headers_of(out)), len(self.headers_of(clean_out)))
-
-    def test_text_before_the_first_header_is_refused(self):
-        rc, _out, _log, err = self.run_sieve(
-            None, src_bytes=b"; a comment\n>r0\n" + self.base.encode() + b"\n")
-        self.assertEqual(rc, 1)
-        self.assertIn("text before the first", err)
-
-    def test_sibling_files_and_glob_characters_in_the_name_are_safe(self):
-        # The shard glob was `{stem}.rank*.fasta`, unescaped, in the user's own
-        # directory. It deleted look-alikes before the input was read, merged any match into
-        # the output, and missed the real shard when the stem held a bracket.
-        for name in ("out.ranked_by_abundance.fasta", "out.rank1_manual.fasta",
-                     "out.notes.fasta"):
-            (self.work / name).write_text(">keep\nACGT\n")
-        records = [(f"r{i}", self.mutate(self.base, 2)) for i in range(5)]
-        rc, out, log, _e = self.run_sieve(records)
-        self.assertEqual(rc, 0, log)
-        for name in ("out.ranked_by_abundance.fasta", "out.rank1_manual.fasta",
-                     "out.notes.fasta"):
-            self.assertTrue((self.work / name).is_file(), f"{name} was deleted")
-            self.assertEqual((self.work / name).read_text(), ">keep\nACGT\n")
-        self.assertNotIn("keep", out.read_text(), "a look-alike was merged into the output")
-
-        rc, out2, log, _e = self.run_sieve(records, out_name="cohort[v2].fasta")
-        self.assertEqual(rc, 0, log)
-        self.assertEqual(len(self.headers_of(out2)), 5,
-                         "a glob character in the name must not hide the shards")
-        # Only the two files the test planted; the run leaves no shard of its own beside
-        # the output, and no `.sieve_*` staging directory either.
-        self.assertEqual(sorted(f.name for f in self.work.glob("*.rank*.fasta")),
-                         ["out.rank1_manual.fasta", "out.ranked_by_abundance.fasta"])
+        self.assertEqual(len(headers_of(out)), 5)
+        self.assertEqual((self.work / "out.rank0.fasta").read_text(), ">keep\nACGT\n")
         self.assertEqual([f.name for f in self.work.glob(".sieve_*")], [])
 
-    def test_a_run_that_promotes_nothing_leaves_the_previous_output_alone(self):
-        # The output was opened for writing before anything was counted, so a run
-        # that promoted nothing truncated the earlier result, and the hint led with
-        # --threshold, which cannot be the cause: an empty promoted set accepts everything.
+    def test_nothing_promoted_is_exit_1_and_the_previous_output_is_kept(self):
         out = self.work / "out.fasta"
         out.write_text(">sentinel\nACGT\n")
-        records = [(f"r{i}", self.mutate(self.base, 2)) for i in range(5)]
-        rc, out, log, err = self.run_sieve(records, min_len=5000)
+        records = [(f"r{i}", self.mutate(self.base, 40)) for i in range(5)]
+        rc, out, _log, err = self.run_sieve(records, min_len=5000)
         self.assertEqual(rc, 1)
-        self.assertEqual(out.read_text(), ">sentinel\nACGT\n", "the earlier result was lost")
-        self.assertNotIn("--threshold", err)
+        self.assertEqual(out.read_text(), ">sentinel\nACGT\n")
         self.assertIn("--min-len", err)
-        self.assertEqual([f.name for f in self.work.glob(".sieve_*")], [])
+        self.assertIn("--allow-empty", err)
+        s = self.summary(out)
+        self.assertEqual((s["run"]["status"], s["run"]["exit_code"]), ("failed", 1))
 
-    def test_empty_records_are_not_counted_as_duplicates(self):
-        records = [("a", self.mutate(self.base, 2)), ("empty1", ""),
-                   ("b", self.mutate(self.base, 2)), ("empty2", "")]
-        rc, _out, log, _e = self.run_sieve(records)
+    def test_allow_empty_writes_the_empty_result_and_exits_0(self):
+        records = [(f"r{i}", self.mutate(self.base, 40)) for i in range(5)]
+        rc, out, log, _e = self.run_sieve(records, min_len=5000, allow_empty=True)
         self.assertEqual(rc, 0, log)
-        self.assertIn("dedup: 4 -> 2 records (0 exact duplicates removed, first copy kept, "
-                      "2 empty records dropped)", log)
+        self.assertEqual(out.read_text(), "")
+        self.assertEqual(self.summary(out)["cohort"]["n_promoted"], 0)
 
-    def test_a_binary_killed_by_a_signal_is_named(self):
-        # A signal death is a negative returncode; it was printed as "exited -4" and
-        # returned to sys.exit, so the shell saw 252. The sieve Makefile builds with
-        # -march=native, so a binary moved to another CPU dies exactly this way.
-        killer = self.work / "killer.sh"
-        killer.write_text("#!/bin/sh\nkill -ILL $$\n")
-        killer.chmod(0o755)
-        records = [(f"r{i}", self.mutate(self.base, 2)) for i in range(3)]
-        src = self.work / "in.fasta"
-        _write(src, records)
-        err = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc = self.sieve.sieve_run(src, self.work / "o.fasta", min_len=1000,
-                                      sieve_bin=str(killer))
-        self.assertEqual(rc, 128 + 4)
-        self.assertIn("SIGILL", err.getvalue())
-        self.assertIn("-march=native", err.getvalue())
-
-    def test_an_unwritable_output_directory_is_not_blamed_on_the_input(self):
-        # `byte_exact_dedup` both reads the input and writes the scratch copy.
+    def test_an_unwritable_output_directory_says_so(self):
+        if os.geteuid() == 0:
+            self.skipTest("root writes anywhere")
         ro = self.work / "ro"
         ro.mkdir()
         src = self.work / "in.fasta"
-        _write(src, [("r0", self.base)])
+        write_fasta(src, [("r0", self.base)])
         ro.chmod(0o500)
         try:
-            err = io.StringIO()
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-                rc = self.sieve.sieve_run(src, ro / "out.fasta", min_len=1000,
-                                          sieve_bin=str(SIEVE_BIN))
-            if os.geteuid() == 0:
-                self.skipTest("root writes anywhere")
-            self.assertEqual(rc, 1)
-            self.assertIn("cannot write beside the output", err.getvalue())
+            rc, _out, err = quiet(sieve_cmd.sieve_run, src, ro / "out.fasta",
+                                  sieve_bin=self.bin)
         finally:
             ro.chmod(0o700)
+        self.assertEqual(rc, 1)
+        self.assertIn("output directory", err)
 
-    def test_the_wrapper_no_longer_arms_the_gate_or_refuses_large_cohorts(self):
-        # The three upstream defects PM-01, PM-02 and PM-08 are fixed in the sieve binary
-        # itself, so the wrapper no longer overrides the warmup, refuses large inputs or
-        # warns about long records. If this test breaks, check that the submodule pin still
-        # names a binary >= v0.2.0.
-        self.assertFalse(hasattr(self.sieve, "LSH_TABLE_LIMIT"))
-        self.assertFalse(hasattr(self.sieve, "SKETCH_LENGTH_LIMIT"))
-        self.assertFalse(hasattr(self.sieve, "ADMISSION_OFF_WARMUP"))
-        records = [(f"r{i}", self.mutate(self.base, 2)) for i in range(3)]
-        _rc, _out, log, _e = self.run_sieve(records)
-        self.assertNotIn("--warmup", log)
+    def test_a_directory_as_the_output_is_a_usage_error(self):
+        src = self.work / "in.fasta"
+        write_fasta(src, [("r0", self.base)])
+        rc, _out, err = quiet(sieve_cmd.sieve_run, src, self.work, sieve_bin=self.bin)
+        self.assertEqual(rc, 2)
+        self.assertIn("must name a file", err)
+
+
+class TestReferenceRowThroughTheSieve(WithBinary):
+    """D22: the reference row is passed through and never absorbs a real row."""
+
+    def alignment(self):
+        ref = self.base
+        variants = [self.mutate(ref, 40) for _ in range(3)]
+        rows = [("REFERENCE_gene len=1500 count=80 type=reference", ref),
+                ("haplotype_00001 count=50 freq=0.62500 tag=variant_rank_1", variants[0]),
+                ("haplotype_00002 count=20 freq=0.25000 tag=WT", ref),
+                ("haplotype_00003 count=9 freq=0.11250 tag=variant_rank_3", variants[1]),
+                ("haplotype_00004 count=1 freq=0.01250 tag=variant_rank_4", variants[2])]
+        return rows
+
+    def test_the_reference_comes_out_first_and_the_wild_type_survives(self):
+        rows = self.alignment()
+        rc, out, log, _e = self.run_sieve(rows)
+        self.assertEqual(rc, 0, log)
+        got = headers_of(out)
+        self.assertEqual(got[0], rows[0][0])
+        self.assertIn("haplotype_00002 count=20 freq=0.25000 tag=WT", got)
+        self.assertEqual(len(got), 5)
+        lines = out.read_text().splitlines()
+        self.assertEqual(lines[1], rows[0][1], "the reference sequence is untouched")
+
+    def test_the_reference_is_not_counted_as_a_record(self):
+        rc, out, _log, _e = self.run_sieve(self.alignment())
+        c = self.summary(out)["cohort"]
+        self.assertEqual((c["n_in"], c["n_promoted"], c["reference_row"]), (4, 4, True))
+
+    def test_a_row_near_the_reference_is_still_judged_only_against_real_rows(self):
+        # One SNV from the reference in 30 kb would be absorbed if the reference were sieved.
+        ref = self.long_base
+        rows = [("REFERENCE_g len=30000 count=1 type=reference", ref),
+                ("haplotype_00001 count=1 freq=1.00000 tag=variant_rank_1",
+                 self.mutate(ref, 1))]
+        rc, out, log, _e = self.run_sieve(rows)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(len(headers_of(out)), 2)
+
+    def test_a_reference_row_alone_is_an_empty_result(self):
+        rows = self.alignment()[:1]
+        rc, _out, _log, err = self.run_sieve(rows)
+        self.assertEqual(rc, 1)
+        self.assertIn("no records", err)
+        rc, out, _log, _e = self.run_sieve(rows, out_name="ok.fasta", allow_empty=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(headers_of(out), [rows[0][0]])
+
+
+class TestCli(WithBinary):
+    def test_the_subcommand_runs_and_ref_is_gone(self):
+        os.environ["DISASSEMBLER_SIEVE_BIN"] = self.bin
+        out = self.work / "o.fasta"
+        rc, log, _e = quiet(cli.main, ["sieve", "-i", str(FIXTURE), "-o", str(out)])
+        self.assertEqual(rc, 0, log)
+        self.assertTrue(out.is_file())
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["sieve", "-i", str(FIXTURE), "-o", str(out), "--ref", str(FIXTURE)])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_the_two_partition_flags_reach_the_binary(self):
+        os.environ["DISASSEMBLER_SIEVE_BIN"] = self.bin
+        out = self.work / "o.fasta"
+        rc, log, _e = quiet(cli.main, ["sieve", "-i", str(FIXTURE), "-o", str(out)])
+        self.assertEqual(rc, 0, log)
+        self.assertIn(" --no-month-partition --dedup --emit-by-record ", log)
+        rc, log, _e = quiet(cli.main, ["sieve", "-i", str(FIXTURE), "-o", str(out),
+                                       "--month-partition", "--no-dedup"])
+        self.assertEqual(rc, 0, log)
+        self.assertNotIn("--no-month-partition", log)
+        self.assertNotIn("--dedup", log)
+        settings = json.loads(out.with_suffix(".summary.json").read_text())["settings"]
+        self.assertEqual((settings["month_partition"], settings["dedup"]), (True, False))
 
 
 if __name__ == "__main__":

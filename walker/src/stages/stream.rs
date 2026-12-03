@@ -214,8 +214,8 @@ impl Fetcher {
                 // threaded from the Python cohort pipelines into every walk, so if the cache
                 // ignored it, a warm run and a cold run of the same command would include
                 // different accessions and the summary, which records `max_size_mb` and not
-                // the cache's history, could not explain the difference. `disassembler fetch`
-                // has its own `--max-size-mb`, so filling a cache at a high cap and walking at
+                // the cache's history, could not explain the difference. A `--fetch-only` run
+                // takes its own `--max-size-mb`, so filling a cache at a high cap and walking at
                 // a low one is a supported thing to do; this is what makes the walk's cap the
                 // one that decides.
                 if len > self.max_compressed_bytes {
@@ -305,7 +305,7 @@ impl Fetcher {
                 });
             }
             if self.offline {
-                // Not every miss is a failure. `disassembler fetch` writes nothing for
+                // Not every miss is a failure. A `--fetch-only` run writes nothing for
                 // an accession Logan has no unitigs for, or one over the cap, because there
                 // is nothing to write; the documented `--offline` run that follows then saw
                 // an ordinary miss and called it an error. The same list and the same flags
@@ -2154,7 +2154,7 @@ mod retry_tests {
 
     /// A negative recorded at fetch time keeps its status in the `--offline` run.
     ///
-    /// `disassembler fetch` writes nothing for an accession Logan has no unitigs for, so the
+    /// A `--fetch-only` run writes nothing for an accession Logan has no unitigs for, so the
     /// documented `--offline` run that follows saw an ordinary cache miss and called it an
     /// error: the same list and the same flags gave `no_logan_data` and exit 0 online, and
     /// `error` plus exit 1 or 3 offline. Since 0.2.0 any error makes the run non-zero, so a

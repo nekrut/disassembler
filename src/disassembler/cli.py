@@ -8,9 +8,7 @@ Each subcommand module under `disassembler.cmd` exposes two callables:
 `add_parser` attaches the subcommand's own argparse to the parent's `subparsers`
 and calls `set_defaults(func=run)`. `run` returns the process exit code.
 
-Atomic subcommands map 1:1 to the current scripts. Composite subcommands
-(`reconstruct`, `from-kmindex`, `from-lexicmap`) call atomics in-process so
-tracebacks stay coherent and stage plumbing is normal Python.
+There is no orchestration here: a workflow, or the recipes in the README, chain the tools.
 """
 
 from __future__ import annotations
@@ -19,50 +17,48 @@ import argparse
 import sys
 from typing import Sequence
 
-from disassembler import __version__
+from disassembler import helptext
 from disassembler.cmd import (
-    fetch,
-    harvest,
     tiler,
-    msa,
-    pipe_from_kmindex,
-    pipe_from_lexicmap,
-    pipe_reconstruct,
     sieve,
     stratify,
     walker,
 )
 
-# Order controls `--help` presentation: atomics first, then composites.
-_ATOMIC = [harvest, stratify, fetch, walker, tiler, sieve, msa]
-_COMPOSITE = [pipe_reconstruct, pipe_from_kmindex, pipe_from_lexicmap]
+# Order controls `--help` presentation.
+_TOOLS = [stratify, walker, tiler, sieve]
 
 # Subcommand names from 0.1.x, mapped to what they are called now. See `main`.
 _RENAMED = {"walker": "walk", "lexicmap": "tile"}
 
+# Subcommands removed in 0.2.0, and what to run instead.
+_REMOVED = {
+    "reconstruct": "run `walk`, then `sieve` if wanted; `walk` writes the alignment itself",
+    "from-kmindex": "run `stratify` on the kmindex result, then `walk`",
+    "from-lexicmap": "run `tile` on the LexicMap table, then `sieve` if wanted",
+    "harvest": "`stratify` and `walk` read a kmindex result directly",
+    "fetch": "run `walk --fetch-only`",
+    "msa": "`walk` and `tile` write the alignment themselves; build a tree from it with a "
+           "tool of your choice",
+}
+
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = helptext.Parser(
         prog="disassembler",
-        description=(
-            "Reconstruct coding haplotypes from planetary sequence indexes. "
-            "Seven atomic subcommands (harvest, stratify, fetch, walk, tile, sieve, msa) "
-            "and three composite pipelines (reconstruct, from-kmindex, from-lexicmap)."
-        ),
+        description="Reconstruct coding haplotypes from planetary sequence indexes.",
+        epilog="Run 'disassembler <COMMAND> --help' for a command's options.",
     )
-    # The walker binary versions separately: `disassembler walk --version`.
-    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True, metavar="<subcommand>")
-    for mod in _ATOMIC + _COMPOSITE:
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="<COMMAND>")
+    for mod in _TOOLS:
         mod.add_parser(sub)
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    # Progress lines carry a U+2713 check mark. With PYTHONIOENCODING=ascii or a
-    # legacy single-byte locale that print raised UnicodeEncodeError, in `msa` after MAFFT
-    # had run and before the alignment was published, so the `finally` deleted it and the
-    # run exited 1 having thrown away the work.
+    # Progress lines carry a U+2713 check mark. With PYTHONIOENCODING=ascii or a legacy
+    # single-byte locale that print raised UnicodeEncodeError after the work was done and
+    # before it was published, and the run exited 1 having thrown it away.
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(errors="backslashreplace")
@@ -82,10 +78,12 @@ def main(argv: Sequence[str] | None = None) -> int:
               f"will be removed in a later release.", file=sys.stderr)
         argv[0] = new
 
-    # `walk` is a passthrough to a foreign binary. argparse's REMAINDER refuses to
-    # collect a leading `--help`/`-h`, so a plain `disassembler walk --help` would
-    # bounce off the top-level parser as "unrecognized arguments". Bypass argparse
-    # entirely for that subcommand: hand every argument after `walk` to walker.run.
+    if argv and argv[0] in _REMOVED:
+        print(f"disassembler: error: `{argv[0]}` was removed in 0.2.0: "
+              f"{_REMOVED[argv[0]]}.", file=sys.stderr)
+        return 2
+
+    # `walk` hands its arguments to the walker binary, which parses them itself.
     if argv and argv[0] == "walk":
         from disassembler.cmd import walker as walker_mod
         ns = argparse.Namespace(passthrough=argv[1:])

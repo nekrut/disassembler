@@ -3,14 +3,18 @@
 //! ```text
 //!  INTO the pipeline (io::input)          OUT of the pipeline (io::output)
 //!  ────────────────────────────           ────────────────────────────────
-//!  --accession-list  FILE                 --out-fasta  reconstructed.fasta
-//!  --accession       ACC                  bubbles.json
-//!  --query           reference CDS FASTA  <query>.summary.json
+//!  --input      accession list FILE       -o FILE      the collapsed alignment
+//!  --accession  ACC                       <stem>.summary.json
+//!  --ref        reference CDS FASTA       on request: per-accession and flagged FASTAs,
+//!                                         the accession table, the reconstructed primaries,
+//!                                         alternatives, bubbles, the SNV table and VCFs
 //! ```
 //!
-//! Everything upstream (kmindex discovery) and downstream (MAFFT, FastTree) stays in the
-//! `disassembler` Python package. The file names below are the contract with the commands
-//! there that run the walker and read its output, so they must not drift.
+//! Recognising a discovery output (a kmindex JSON, a LexicMap table) is done upstream, by
+//! `disassembler walk` in the Python package, which hands this binary a bare list. The
+//! alignment's header conventions are shared with `disassembler tile` and must not drift.
 
 pub mod input;
+pub mod msa;
 pub mod output;
+pub mod table;

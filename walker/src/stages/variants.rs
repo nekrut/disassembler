@@ -5,8 +5,8 @@
 //! puts it back, as one extra record per site.
 //!
 //! IN   UnitigGraph, Subgraph, GafPath, Query
-//! OUT  `Vec<AltHaplotype>`. Written to `alt_haplotypes.fasta` unless `--no-emit-alts`, and
-//!      also computed for `--emit-vcf` and `--emit-snv-table`
+//! OUT  `Vec<AltHaplotype>`. Always computed, since the SNV rows and the summary's counts
+//!      come from it; the sequences are written only with `--alts`
 //!
 //! # What counts as a site worth recovering
 //!
@@ -498,11 +498,6 @@ pub fn find_alts(
     path: &GafPath,
     query: &Query,
 ) -> Result<(Vec<AltHaplotype>, VariantStats)> {
-    // The fork scan runs whatever the output flags say; only the splicing is conditional.
-    // The scan decides `mixed=` and `min_vaf=` on the primary's own header, and a mixture
-    // flag computed only when alternatives were asked for is worse than none:
-    // `--no-emit-alts` would publish `mixed=0` for a sequence nobody looked at.
-    let want_alts = cfg.emit_alts || cfg.emit_vcf || cfg.emit_snv_table;
     if path.steps.len() < 2 || subgraph.nodes.is_empty() {
         return Ok((Vec::new(), VariantStats::default()));
     }
@@ -608,10 +603,6 @@ pub fn find_alts(
             // the measurement that set this rule.
             if delta == 0 {
                 second_allele_here = true;
-            }
-            // Everything below builds the allele as a sequence, which only an output needs.
-            if !want_alts {
-                continue;
             }
             // Counted after the gates, so this is "credible alleles we could not emit", not
             // "branches we did not look at". After the rejoin test too, so it means
@@ -731,19 +722,11 @@ pub fn find_alts(
         rejected_large, cfg.max_alt_indel, rejected_frameshift, rejected_window,
         identical
     );
-    if !want_alts {
-        eprintln!(
-            "[{}] variants: no variant output requested, so alleles were counted and not \
-             built; the {} two-allele site(s) on the route are still reported as mixed= and \
-             min_vaf= on the primary",
-            subgraph.accession, two_allele_sites
-        );
-    }
     // Say it, rather than leaving the caller to infer truncation from a bubble count.
     if beyond_cap > 0 {
         eprintln!(
             "[{}] WARNING: {} credible alternative allele(s) beyond --max-alts {} were \
-             omitted. alt_haplotypes.fasta, the VCF and snvs.tsv are incomplete for this \
+             omitted. The alternatives, the VCF and the SNV table are incomplete for this \
              accession, and the omitted sites are the 3' ones: raise --max-alts to recover \
              them.",
             subgraph.accession, beyond_cap, cfg.max_alts
@@ -1057,21 +1040,6 @@ mod tests {
         assert_eq!(stats.min_site_vaf, 1.0, "no site means no weakest allele, which is 1.0");
     }
 
-    /// The mixture scan must not depend on the output flags: it decides `mixed=` on the
-    /// primary's own header, so skipping it under `--no-emit-alts` would publish `mixed=0`
-    /// for a sequence nothing examined.
-    #[test]
-    fn the_mixture_is_measured_even_when_no_variant_output_is_wanted() {
-        let g = two_diamonds(60.0, 40.0, 55.0, 45.0);
-        let sub = subgraph_of(&g);
-        let quiet = Config { emit_alts: false, emit_vcf: false, emit_snv_table: false, ..cfg(true) };
-        let (alts, stats) =
-            super::find_alts(&quiet, &g, &sub, &walked_two(), &q("ACGTAGAT")).expect("find_alts");
-        assert!(alts.is_empty(), "no allele file was asked for");
-        assert_eq!(stats.two_allele_sites, 2, "the sites are still counted");
-        assert!((stats.min_site_vaf - 0.55).abs() < 1e-9);
-    }
-
     /// A diamond: node 0 forks to either 1 or 2, both rejoin at 3. k=4, so overlap is 3 and
     /// each branch contributes one base. The walked path takes branch 1.
     ///
@@ -1131,8 +1099,8 @@ mod tests {
             n_records: 1,
         }
     }
-    fn cfg(emit: bool) -> Config {
-        Config { graph_k: 4, min_cov: 0.0, emit_alts: emit, ..Config::default() }
+    fn cfg(_emit: bool) -> Config {
+        Config { graph_k: 4, min_cov: 0.0, ..Config::default() }
     }
 
     fn maj(on: bool) -> Config {
@@ -1400,15 +1368,6 @@ mod tests {
         // And the same on a flanked window, now that such a window reaches the rule at all.
         assert!(prefer_majority(&c, &g, &s, &walked_window(1, 5), &q("ACGTAG")).unwrap().is_none(),
                 "nor on a flanked window");
-    }
-
-    #[test]
-    fn emits_nothing_when_switched_off() {
-        assert!(Config::default().emit_alts, "on by default; the records go to their own file");
-        let g = diamond(60.0, 40.0);
-        let s = subgraph_of(&g);
-        let alts = find_alts(&cfg(false), &g, &s, &walked(), &q("ACGTAG")).unwrap();
-        assert!(alts.is_empty());
     }
 
     /// 60/40: both alleles clear the gates, so the minor one is a real second haplotype.

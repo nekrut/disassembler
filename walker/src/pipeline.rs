@@ -3,11 +3,11 @@
 //! ```text
 //!  io::input                                                          io::output
 //!  ─────────                                                          ──────────
-//!  accession list                                              reconstructed.fasta
-//!  reference CDS                                               alt_haplotypes.fasta
-//!       │                                                      bubbles.json
-//!       │                                                      <ACC>.vcf, snvs.tsv
-//!       │                                                      summary.json
+//!  accession list                                              the alignment (-o)
+//!  reference CDS                                               its summary
+//!       │                                                      on request: the accession
+//!       │                                                      table, FASTAs, bubbles,
+//!       │                                                      VCFs and the SNV table
 //!       ▼                                                            ▲
 //!  ┌─────────────────────────── pipeline::run ────────────────────────┴───┐
 //!  │                                                                      │
@@ -185,7 +185,7 @@ pub fn run_fetch_only(
 
     let fetcher = stages::stream::Fetcher::new_for(cfg, total);
     let fetcher = &fetcher;
-    // Results, not counts: the frozen-input route (`disassembler fetch` into a cache, then
+    // Results, not counts: the frozen-input route (`--fetch-only` into a cache, then
     // `--offline`) is the one step whose whole purpose is reproducibility, so it has to leave
     // a record of what it froze.
     let collected: Arc<Mutex<Vec<AccessionResult>>> = Arc::new(Mutex::new(Vec::new()));
@@ -349,10 +349,11 @@ pub fn run(
     cfg: &Config,
     accessions: Vec<Accession>,
     queries: &[Query],
+    grid: &crate::grid::GridRef,
     journal: Option<&crate::io::output::Journal>,
 ) -> Result<Summary> {
     if queries.is_empty() {
-        return Err(crate::error::Error::Usage("no queries supplied".into()));
+        return Err(crate::error::Error::Input("no queries supplied".into()));
     }
 
     let total = accessions.len();
@@ -395,7 +396,7 @@ pub fn run(
         for _ in 0..cfg.compute_workers {
             let rx = Arc::clone(&fetch_rx);
             let tx = result_tx.clone();
-            scope.spawn(move || compute_worker(cfg, queries, query_index, rx, tx));
+            scope.spawn(move || compute_worker(cfg, queries, grid, query_index, rx, tx));
         }
         drop(result_tx);
         // Only the compute workers may hold the receiving end. While this thread kept a
@@ -481,7 +482,7 @@ fn report(done: usize, total: usize, r: &AccessionResult) {
                 r.subgraph_nodes,
                 cov,
                 pid,
-                r.bubbles.len(),
+                r.n_bubbles,
                 haps_info
             );
         }
@@ -504,6 +505,11 @@ fn report(done: usize, total: usize, r: &AccessionResult) {
             "[{done}/{total}] {}: too_large, skipped ({})",
             r.accession,
             r.error.as_deref().unwrap_or("over the cap")
+        ),
+        Outcome::Unplaced => crate::outln!(
+            "[{done}/{total}] {}: unplaced ({})",
+            r.accession,
+            r.error.as_deref().unwrap_or("could not be put on the grid reference")
         ),
         Outcome::Failed => crate::outln!(
             "[{done}/{total}] {}: ERROR: {}",
@@ -577,6 +583,7 @@ fn fetch_worker<F: Fetch + ?Sized>(
 fn compute_worker(
     cfg: &Config,
     queries: &[Query],
+    grid: &crate::grid::GridRef,
     query_index: &stages::anchor::QueryIndex,
     input: SharedReceiver<FetchedUnitigs>,
     out: std::sync::mpsc::Sender<AccessionResult>,
@@ -602,7 +609,7 @@ fn compute_worker(
         // result and keeps the worker alive.
         let panic_acc = accession.clone();
         let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_one(cfg, queries, query_index, fetched)
+            run_one(cfg, queries, grid, query_index, fetched)
                 .unwrap_or_else(|e| result_for_error(index, accession, e.to_string(), &e))
         }))
         .unwrap_or_else(|p| {
@@ -628,6 +635,7 @@ fn compute_worker(
 fn run_one(
     cfg: &Config,
     queries: &[Query],
+    grid: &crate::grid::GridRef,
     query_index: &stages::anchor::QueryIndex,
     fetched: FetchedUnitigs,
 ) -> Result<AccessionResult> {
@@ -698,6 +706,9 @@ fn run_one(
             majority_corrections: 0,
             majority: crate::types::MajorityReport::default(),
             variants: crate::types::VariantStats::default(),
+            grid: None,
+            n_alts: 0,
+            n_bubbles: 0,
         });
     }
 
@@ -1219,7 +1230,31 @@ fn run_one(
 
     // A path that failed the coverage gate is no_path.
     let haplotype = haplotypes.first().cloned();
-    let outcome = if !haplotypes.is_empty() {
+
+    // Onto the grid reference, whichever reference won.
+    let t = Instant::now();
+    let winner = queries.iter().position(|q| std::ptr::eq(q, query)).unwrap_or(0);
+    let (placed, unplaced) = match &haplotype {
+        Some(h) => match stages::place::run(cfg, grid, winner, h, &alts, &accession) {
+            Ok(p) => (Some(p), None),
+            Err(why) => {
+                eprintln!("[{accession}] unplaced: {why}. It is in no alignment.");
+                (None, Some(why))
+            }
+        },
+        None => (None, None),
+    };
+    timing.place = t.elapsed().as_secs_f64();
+    timing.total = t_start.elapsed().as_secs_f64();
+    let (n_alts, n_bubbles) = (alts.len(), bubbles.len());
+    if !cfg.keep_alts {
+        alts = Vec::new();
+    }
+    let bubbles = if cfg.keep_bubbles { bubbles } else { Vec::new() };
+
+    let outcome = if unplaced.is_some() {
+        Outcome::Unplaced
+    } else if !haplotypes.is_empty() {
         Outcome::Success
     } else if !graph_has_links {
         // No `L:` token anywhere in the file, so nothing could have spanned more than one
@@ -1252,7 +1287,10 @@ fn run_one(
         haplotypes,
         bubbles,
         timing,
-        error: None,
+        error: unplaced,
+        grid: placed,
+        n_alts,
+        n_bubbles,
         anchor_used: anchor_used_for_output,
         candidates: candidate_reports,
         subgraph_fraction: Some(subgraph_fraction),
@@ -1516,7 +1554,7 @@ mod fetch_panic_tests {
     }
 
     /// An unwinding fetch thread re-panics in `thread::scope`, so without a `catch_unwind`
-    /// `main` exits 101 with no FASTA, no summary and no `skipped.tsv`, and the collector
+    /// `main` exits 101 with no alignment, no summary and no accession table, and the collector
     /// never runs: hours of work lost to one panic.
     #[test]
     fn a_panicking_fetch_fails_its_own_accession_and_the_others_still_land() {

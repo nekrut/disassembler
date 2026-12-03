@@ -1093,6 +1093,9 @@ pub enum Outcome {
     /// A negative, not an error, for the same reason `no_logan_data` is. An accession whose
     /// gene fits inside a single unitig still reconstructs and is still `success`.
     NoLinks,
+    /// Reconstructed, but it could not be put on the grid reference's coordinates, so it is
+    /// in no alignment. `error` says why.
+    Unplaced,
     Failed,
 }
 
@@ -1109,6 +1112,7 @@ impl Outcome {
                 | Outcome::TooLarge
                 | Outcome::SubgraphTooLarge
                 | Outcome::NoLinks
+                | Outcome::Unplaced
         )
     }
 }
@@ -1123,6 +1127,7 @@ pub struct Timing {
     pub align: f64,
     pub stitch: f64,
     pub phase: f64,
+    pub place: f64,
     pub total: f64,
 }
 
@@ -1311,7 +1316,7 @@ pub struct AccessionResult {
     /// Everything written to the main FASTA; holds the single primary haplotype.
     pub haplotypes: Vec<Haplotype>,
     /// Second alleles recovered at biallelic sites by `stages::variants`, written to their own
-    /// file (`alt_haplotypes.fasta`). Never combined with each other: one allele per record,
+    /// file (`--alts`). Never combined with each other: one allele per record,
     /// a substitution or an in-frame indel.
     pub alts: Vec<AltHaplotype>,
     pub bubbles: Vec<Bubble>,
@@ -1359,6 +1364,11 @@ pub struct AccessionResult {
     /// still records the size that got it skipped, and a reconstruction that later failed
     /// still names the bytes it failed on.
     pub payload: Payload,
+    /// The primary on the grid reference, when it has one.
+    pub grid: Option<GridPlacement>,
+    /// Counts that outlive `alts` and `bubbles`, which a worker drops unless a file wants them.
+    pub n_alts: usize,
+    pub n_bubbles: usize,
 }
 
 /// How the second, pruned alignment pass ended for one accession.
@@ -1477,8 +1487,99 @@ impl AccessionResult {
             ka_max: 0.0,
             depth_saturated: false,
             payload: Payload::default(),
+            grid: None,
+            n_alts: 0,
+            n_bubbles: 0,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// the reference grid
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndelKind {
+    Ins,
+    Del,
+}
+
+/// One insertion or deletion in the sample, on reference coordinates. The tiler's shape
+/// (`Indel` in `src/disassembler/cmd/tiler.py`), so both engines print the same notation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Indel {
+    pub kind: IndelKind,
+    /// 0-based. A deletion starts here; an insertion sits before this position.
+    pub pos: u32,
+    pub len: u32,
+    /// The inserted bases, or the reference bases deleted.
+    pub bases: Vec<u8>,
+    /// Too close to an end of the row to be trusted.
+    pub edge: bool,
+}
+
+impl Indel {
+    /// 1-based, HGVS-like: `685_686insT`, `2316_2321del`, `709del`, with `(edge)` appended.
+    pub fn notation(&self) -> String {
+        let s = match self.kind {
+            IndelKind::Ins => format!(
+                "{}_{}ins{}",
+                self.pos,
+                self.pos + 1,
+                String::from_utf8_lossy(&self.bases)
+            ),
+            IndelKind::Del if self.len == 1 => format!("{}del", self.pos + 1),
+            IndelKind::Del => format!("{}_{}del", self.pos + 1, self.pos + self.len),
+        };
+        if self.edge {
+            s + "(edge)"
+        } else {
+            s
+        }
+    }
+
+    /// Change in sequence length: positive for an insertion.
+    pub fn delta(&self) -> i64 {
+        match self.kind {
+            IndelKind::Ins => self.len as i64,
+            IndelKind::Del => -(self.len as i64),
+        }
+    }
+}
+
+/// One SNV site of an accession: where it is, and what was seen there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VcfRow {
+    /// 1-based, on the grid reference.
+    pub pos: usize,
+    pub ref_base: u8,
+    /// Set when the row came from an allele carrying several linked substitutions.
+    pub block: Option<usize>,
+    pub ka_saturated: bool,
+    /// `(base, frequency, ka)` of each allele that is not the reference base.
+    pub alts: Vec<(u8, f64, f32)>,
+    pub ref_ka: f32,
+    pub fork: UnitigId,
+}
+
+/// A primary on the grid: its row, what the clean rules say of it, and its SNV sites.
+#[derive(Debug, Clone)]
+pub struct GridPlacement {
+    /// Reference-length, upper case, `-` where the primary has no base.
+    pub row: Vec<u8>,
+    pub indels: Vec<Indel>,
+    /// Columns `[first, end)` the row reaches.
+    pub span: (u32, u32),
+    pub coverage: f64,
+    pub pident: f64,
+    pub mode: crate::grid::AlnMode,
+    pub verdict: crate::clean::Verdict,
+    pub frameshift: bool,
+    pub stop_codons: Vec<u32>,
+    pub qc: crate::clean::CodonQc,
+    pub snv_rows: Vec<VcfRow>,
+    /// SNV sites inside an insertion, which have no grid position to be reported at.
+    pub snv_off_grid: u32,
 }
 
 #[cfg(test)]
@@ -1564,6 +1665,7 @@ mod tests {
             Outcome::TooLarge,
             Outcome::SubgraphTooLarge,
             Outcome::NoLinks,
+            Outcome::Unplaced,
             Outcome::Failed,
         ] {
             let expected = match o {
@@ -1573,7 +1675,8 @@ mod tests {
                 | Outcome::NoLoganData
                 | Outcome::TooLarge
                 | Outcome::SubgraphTooLarge
-                | Outcome::NoLinks => true,
+                | Outcome::NoLinks
+                | Outcome::Unplaced => true,
                 // Not negatives: one worked, the other broke.
                 Outcome::Success | Outcome::Failed => false,
             };

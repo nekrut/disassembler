@@ -78,33 +78,15 @@ class TestWalkerVersionFloor(unittest.TestCase):
                                 f"walker/Cargo.toml is {ver}, below the floor this package "
                                 f"enforces at run time")
 
-    def test_the_walker_passthrough_refuses_an_old_binary(self):
-        # `run_walker` is the entry the composites use; the top-level `walk` subcommand
-        # execv's through the same resolver.
+    def test_walk_refuses_an_old_binary_before_running_it(self):
+        import argparse
         from disassembler.cmd import walker as walker_cmd
         old = stub(self.dir, '#!/bin/sh\necho "logan-walker 0.1.0"\n')
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc = walker_cmd.run_walker(["--version"], walker_bin=old)
-        self.assertNotEqual(rc, 0)
+            rc = walker_cmd.run(argparse.Namespace(passthrough=["--walker-bin", old, "-a", "SRR1"]))
+        self.assertEqual(rc, 127)
         self.assertIn("0.1.0", err.getvalue())
-
-    def test_reconstruct_refuses_before_it_fetches_anything(self):
-        from disassembler.cmd import pipe_reconstruct as pr
-        from disassembler.stage import stage_args
-        old = stub(self.dir, '#!/bin/sh\necho "logan-walker 0.1.0"\n')
-        q = self.dir / "q.fasta"
-        q.write_text(">g\nATGGCTGAATAA\n")
-        out = self.dir / "out"
-        ns = stage_args(pr, query=[str(q)], accession="SRR1",
-                        out_dir=str(out), walker_bin=old, walker_args=[])
-        err = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc = pr.run(ns)
-        self.assertNotEqual(rc, 0)
-        self.assertIn("logan-walker 0.1.0", err.getvalue())
-        self.assertFalse(any(out.rglob("*.fasta")) if out.exists() else False,
-                         "nothing may be produced from a walker this package refuses")
 
 
 if __name__ == "__main__":

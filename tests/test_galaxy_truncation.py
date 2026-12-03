@@ -26,8 +26,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from disassembler import cli
 from disassembler.cmd import tiler as lms
-from disassembler.stage import stage_args
 
 REF = ">gene\nATGGCTGAATAA\n"
 
@@ -112,17 +112,12 @@ class TestTruncatedGalaxyDownload(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_tiler(self, mode, **kw):
+    def run_tiler(self, mode, *extra):
         type(self).server.mode = mode
-        ns = stage_args(
-            lms,
-            ref=str(self.ref),
-            dataset="f2db41e1fa331b3e",
-            base_url=self.base,
-            api_key="not-a-real-key",
-            out_prefix=str(self.dir / "out") + "/",
-            **kw,
-        )
+        ns = cli.build_parser().parse_args(
+            ["tile", "--ref", str(self.ref), "-d", "f2db41e1fa331b3e",
+             "--base-url", self.base, "--api-key", "not-a-real-key",
+             "-o", str(self.dir / "out" / "gene.fasta"), *extra])
         err, out = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = lms.run(ns)
@@ -165,7 +160,7 @@ class TestTruncatedGalaxyDownload(unittest.TestCase):
     def test_max_records_stops_the_loop_without_tripping_the_check(self):
         # A preview deliberately leaves bytes unread, so owing bytes is expected here and
         # must not be reported as a truncated download.
-        rc, err = self.run_tiler("complete", max_records=10)
+        rc, err = self.run_tiler("complete", "--max-records", "10")
         self.assertEqual(rc, 0, err)
         self.assertNotIn("Content-Length", err)
 

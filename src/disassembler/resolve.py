@@ -95,11 +95,11 @@ class ToolNotFound(RuntimeError):
     """A required external binary could not be resolved. Exit 127, as a shell would."""
 
 
-def not_found_message(tool: str, prog: str = "disassembler") -> str:
+def not_found_message(tool: str) -> str:
     """One message naming the file, the resolution order, and how to get it."""
     t = TOOLS[tool]
     return (
-        f"{prog}: {t['file']} not found. It is looked for as {t['flag']}, then "
+        f"{t['file']} not found. It is looked for as {t['flag']}, then "
         f"${t['env']}, then on PATH, then in this checkout. Build it "
         f"(`{t['build']}`) or install it (`{t['conda']}`)."
     )
@@ -135,4 +135,38 @@ def walker_version_error(path: str) -> str | None:
                 f"logan-walker >= {need}. The biocontainer "
                 f"disassembler:0.1.1--pyhdfd78af_0 ships 0.1.0: use a later build, or "
                 f"`conda install 'logan-walker>={need}'`.")
+    return None
+
+
+# The sieve wrapper relies on flags added in kmer-diversity-sieve 0.3.0 (--output, --dedup,
+# --emit-by-record, --no-month-partition). An older binary ignores flags it does not know, so
+# it would run with its month partition on and its headers cut at 255 characters, and say
+# nothing. It also has no --version, which is how it is recognised.
+MIN_SIEVE_VERSION = (0, 3, 0)
+_SIEVE_VER = re.compile(r"^kmer-diversity-sieve (\d+)\.(\d+)\.(\d+)")
+
+
+def sieve_version(path: str) -> tuple | None:
+    """`(major, minor, patch)` of the sieve binary at `path`, or None if it does not say."""
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = _SIEVE_VER.match(out)
+    return tuple(map(int, m.groups())) if m else None
+
+
+def sieve_version_error(path: str) -> str | None:
+    """None if `path` is a new enough sieve binary, else a message naming what is wrong."""
+    need = ".".join(map(str, MIN_SIEVE_VERSION))
+    got = sieve_version(path)
+    if got is None:
+        return (f"{path} does not answer --version, so it is older than "
+                f"kmer-diversity-sieve {need}, which this disassembler needs. Rebuild it "
+                f"(`{TOOLS['sieve']['build']}`), install a newer one, or point "
+                f"${TOOLS['sieve']['env']} at one.")
+    if got < MIN_SIEVE_VERSION:
+        return (f"{path} is kmer-diversity-sieve {'.'.join(map(str, got))}; this "
+                f"disassembler needs >= {need}.")
     return None

@@ -5,10 +5,11 @@ Concordance baselines for `logan-walker`, checked by
 changed after the first one was captured and both behaviours are worth gating:
 
 - **old-behaviour** (this directory): the primary haplotype each accession must reproduce byte
-  for byte under `--prune-frac 0.0 --no-prefer-majority --no-emit-alts`.
-- **default-flag** (`default/`): every output the walk produces with no flags but
-  `--emit-vcf --emit-snv-table`, which is what users actually run. A writer that is off by
-  default produces nothing to gate.
+  for byte under `--prune-frac 0.0 --no-prefer-majority`, read from `--reconstructed`.
+- **default-flag** (`default/`): every output the walk can write, with no flag that changes a
+  result, which is what users actually run. Each on-request output is asked for
+  (`--per-accession --flagged --accession-table --reconstructed --alts --bubbles --snv-table
+  --vcf-dir`), because a file that is never written cannot be gated.
 
 All fixtures were captured under GraphAligner 1.0.17b, which is recorded in
 `GRAPHALIGNER_VERSION`; the gate warns when it runs under a different one.
@@ -21,21 +22,29 @@ All fixtures were captured under GraphAligner 1.0.17b, which is recorded in
 | `SRR12363134` | *C. auris* ERG11 | `queries/markers/candida_auris_erg11.fasta` | 1,575 nt | 1,575 nt | byte-exact |
 | `SRR8209082` | HIV-1 *pol* | `queries/query_hiv1_pol.fasta` | 2,740 nt | 2,739 nt | reported only |
 
-Each `*.primary.fasta` is the walker's FASTA output verbatim. `SRR8209082` is reported rather
+Each `*.primary.fasta` is the walker's `--reconstructed` output verbatim (the primary as
+reconstructed, before it is placed on the reference grid). `SRR8209082` is reported rather
 than gated here because its **unpruned** route is not reproducible across GraphAligner versions:
 its 34,582-node neighbourhood is 42% of the whole graph, and 1.0.17b and 1.0.20 take different
 routes through it. The default pruning is what stabilises it, which is why the other set can
-gate it.
+gate it. Its unpruned primary also carries two single-base insertions, so it is flagged as a
+frameshift and its alignment holds the reference row alone. That is why this set runs with
+`--allow-empty`, which changes the exit status and nothing else.
 
 ## The default-flag set
 
-| accession | primary | alts | bubbles | SNV rows | VCF | summary |
-|---|---|---|---|---|---|---|
-| `ERR2028820` | 1,275 nt | none | 1 | none | none | gated |
-| `SRR12363134` | 1,575 nt | none | 0 | none | none | gated |
-| `SRR8209082` | 2,738 nt | 1 (`vaf=0.310`) | 0 | 1 | 1 row | gated |
+| accession | primary | alignment row | alts | bubbles | SNV rows | VCF | table, summary |
+|---|---|---|---|---|---|---|---|
+| `ERR2028820` | 1,275 nt | clean, 6 substitutions | none | 1 | none | none | gated |
+| `SRR12363134` | 1,575 nt | clean, wild type | none | 0 | none | none | gated |
+| `SRR8209082` | 2,738 nt | clean, 68 substitutions, last base missing | 1 (`vaf=0.310`) | 0 | 1 | 1 row | gated |
 
-Three things worth knowing before trusting a green run:
+Per accession the fixtures are `<tag>.primary.fasta` (`--reconstructed`), `<tag>.msa.fasta`
+(the alignment `-o` names), `<tag>.accessions.fasta` (`--per-accession`),
+`<tag>.accessions.tsv` (`--accession-table`), `<tag>.alts.fasta`, `<tag>.bubbles.json`,
+`<tag>.snvs.tsv`, `<tag>.vcf` and `<tag>.summary.json`.
+
+Four things worth knowing before trusting a green run:
 
 1. **`SRR8209082` is gated here, unlike above**, on the evidence of three independent default
    runs that agreed byte for byte across all five outputs. That covers one machine at one
@@ -51,9 +60,16 @@ Three things worth knowing before trusting a green run:
    candidate alleles are all rejected for unrelated reasons, and `SRR12363134` has no on-path
    fork. A green run here says nothing about `prefer_majority`; the only coverage of that path
    is `walker/tests/cli.rs`.
+4. **None of the three is flagged, carries an indel, or is unplaced.** All three primaries are
+   clean and gap-free against their reference, apart from `SRR8209082`'s missing last base.
+   The frame rule, the stop rule, indel notation and the collapse of several accessions into
+   one row are covered by `walker/tests/cli.rs` and the shared cases in
+   `tests/fixtures/clean_rules.tsv`, not here.
 
-`alts.fasta` is empty for the two clonal isolates, and a **missing** VCF fixture is itself an
-assertion: those two recover no SNVs, so a VCF appearing is a real change.
+`alts.fasta` is empty for the two clonal isolates, and a **missing** fixture is itself an
+assertion. There is no VCF fixture for those two, which recover no SNVs, and no
+`flagged.fasta` fixture for any of the three, so a VCF or a flagged record appearing is a real
+change.
 
 Why `SRR8209082` has no bubbles while carrying a real second population: its one genuine
 alternative rejoins the route after 31 unitigs (`detour=31` on its alt record), and this stage
@@ -63,29 +79,29 @@ VCF, the SNV table and the alt FASTA, and has never been in `bubbles.json`.
 ## What the gate asserts
 
 The old-behaviour set byte-compares the primary sequence and nothing else. The default-flag set
-compares the full primary record, the alt haplotypes, the SNV table, the VCF, `bubbles.json` and
-the summary.
+compares the alignment, the per-accession FASTA, the reconstructed primary record, the alt
+haplotypes, the SNV table, the VCF, `bubbles.json`, the accession table and the summary.
 
-Summaries are compared through [`../mask_summary.py`](../mask_summary.py), which replaces what
-cannot reproduce: the clock (`run.started`, `run.wall_seconds`, `run.stage_seconds`, each
-record's `timing` and `wall_seconds`), the machine (`tool.external[].path`, `inputs.source.id`
-and `kind`, since a cached CI run and a cold local one differ there), the versions under test
-(`tool.version`, `tool.disassembler`), and each record's `payload.source`, `payload.etag`,
-`payload.last_modified` and `payload.fetched_at`. A warm cache has no HTTP response behind it,
-so the middle two are absent on a cached run and present on a cold one; the mask inserts all
-four whether or not they were there, so the two forms compare equal.
+The summary and the accession table are compared through
+[`../mask_summary.py`](../mask_summary.py), which replaces what cannot reproduce. In the
+summary that is the clock (`run.started`, `run.wall_seconds`, `run.stage_seconds`), the machine
+(`tool.external[].path`, `inputs.source.id` and `kind`, since a cached CI run and a cold local
+one differ there) and the versions under test (`tool.version`, `tool.disassembler`). In the
+table it is the `source` and `etag` columns: a warm cache has no HTTP response behind it, so
+`etag` can be empty on a cached run and filled on a cold one, and both columns are replaced
+whatever they held, so the two forms compare equal.
 
-`payload.bytes` and `payload.sha256` are **gated**, not masked. They are identical on every
-ingest path, because a cache file is byte-identical to the S3 object, so gating them makes the
-run fail when Logan regenerates a gated accession. The `u/` objects are unversioned and mutable
-and a 5,000-key sample on 2026-11-16 found 3.1% rewritten since the 2024-03 load, so that is a
-real event rather than a hypothetical one. It is a different failure from a walk regression, and
-the diff says which.
+The table's `bytes` and `sha256` columns and the summary's `inputs.objects` are **gated**, not
+masked. They are identical on every ingest path, because a cache file is byte-identical to the
+S3 object, so gating them makes the run fail when Logan regenerates a gated accession. The
+`u/` objects are unversioned and mutable and a 5,000-key sample on 2026-11-16 found 3.1%
+rewritten since the 2024-03 load, so that is a real event rather than a hypothetical one. It is
+a different failure from a walk regression, and the diff says which.
 
-Everything else in the summary is gated: every count in `discards` and `cohort`, every
-`seq_sha256`, every setting, and the block order. No normalisation is applied anywhere. The VCF
-carries no `##fileDate` and no command line, and the FASTA headers hold only walk statistics, so
-every file is byte-comparable as written.
+Everything else is gated: every count in `discards` and `cohort`, every other column of the
+table (`seq_sha256` among them), every setting, and the block and column order. No other
+normalisation is applied anywhere. The VCF carries no `##fileDate` and no command line, and the
+FASTA headers hold only walk statistics, so every other file is byte-comparable as written.
 
 A clean run leaves no `.partial.fasta` or `.journal.jsonl`: the walker writes both as it goes
 and removes them once the real outputs are on disk, so finding one in an output directory means
@@ -97,21 +113,33 @@ Run the gate with `LOGAN_GOLDEN_WORK` set so its outputs survive, then copy what
 
 ```bash
 LOGAN_GOLDEN_WORK=/tmp/golden bench/check_golden.sh
-cp /tmp/golden/def-<tag>/<query stem>.summary.json default/<tag>.summary.json
+cp /tmp/golden/def-<tag>/aln.summary.json default/<tag>.summary.json
 ```
 
-The other default-flag fixtures come from the same directory: `primary.fasta`,
-`alt_haplotypes.fasta`, `snvs.tsv`, `<acc>.vcf` and `bubbles.json` become
-`default/<tag>.{primary.fasta,alts.fasta,snvs.tsv,vcf,bubbles.json}`. Without
-`LOGAN_GOLDEN_WORK` the gate works in a temp directory it deletes on exit and there is nothing
-to copy.
+The other default-flag fixtures come from the same directory, where every output is named
+after `-o aln.fasta`:
+
+| produced | fixture |
+|---|---|
+| `aln.fasta` | `default/<tag>.msa.fasta` |
+| `aln.accessions.fasta` | `default/<tag>.accessions.fasta` |
+| `aln.accessions.tsv` | `default/<tag>.accessions.tsv` |
+| `aln.reconstructed.fasta` | `default/<tag>.primary.fasta` |
+| `aln.alts.fasta` | `default/<tag>.alts.fasta` |
+| `aln.bubbles.json` | `default/<tag>.bubbles.json` |
+| `aln.snvs.tsv` | `default/<tag>.snvs.tsv` |
+| `<acc>.vcf` | `default/<tag>.vcf` |
+
+Without `LOGAN_GOLDEN_WORK` the gate works in a temp directory it deletes on exit and there is
+nothing to copy.
 
 For the old-behaviour set, run the walker with `--prune-frac 0.0 --no-prefer-majority
---no-emit-alts` under the GraphAligner version in `environment.yml`, save the primary, and
-update `GRAPHALIGNER_VERSION`.
+--allow-empty --reconstructed <FILE>` under the GraphAligner version in `environment.yml`, save
+the reconstructed primary, and update `GRAPHALIGNER_VERSION`.
 
-Regenerate from a **cold** run when the thing being re-captured is a summary, so that
-`payload` is populated from a real HTTP response rather than from a cache.
+Regenerate a summary or an accession table from a **cold** run (no `LOGAN_UNITIGS_CACHE`), so
+that the fixture reads as a real fetch. The gate itself does not depend on it: the fields that
+differ between a cold and a cached run are the masked ones.
 
 ## Why these accessions
 
@@ -137,6 +165,8 @@ that walker.
 | 2026-10-18 | all three fixtures recaptured from the Rust walker under GraphAligner 1.0.17b. The two gated primaries gained their final base, the stop codon 1.0.19 and 1.0.20 clip |
 | 2026-11-13 | the default-flag set added, because the old gate switches off three of the four steps that shape a default primary and compares only the bare sequence |
 | 2026-11-18 | the summaries moved to `"schema": 2` and gained `prune_min_abund`, `abundance_missing`, `no_links`, `mixed`, `two_allele_sites` and `min_site_vaf`; the primary headers gained `min_vaf=`. The majority correction, which had been discarded unless the aligner's row spanned the whole path, now runs under default flags, so `SRR8209082`'s route moved from 2,506 to 2,479 unitigs. Its `bubbles.json` went from 3,632 bubbles to none, under a depth-relative floor: every one of the 3,632 had its strongest allele at 66x or less against a 15,000x gene, a median of 11.9x. The file is now eight lines and committed rather than gated by a checksum |
+
+| 2026-12-03 | 0.2.0's outputs. The summaries moved to `"schema": 3` and hold nothing per accession; `msa.fasta`, `accessions.fasta` and `accessions.tsv` were added; `snvs.tsv` gained its `anchor` column. The reconstructed primaries, alternatives, bubbles and the VCF were not recaptured and still compare byte for byte, and no count that the old summaries held changed |
 
 Each of those recaptures was verified to contain only its intended diff before the fixtures were
 replaced.

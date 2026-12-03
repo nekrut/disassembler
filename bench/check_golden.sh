@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Golden concordance gate for logan-walker. Two sets, both run here:
 #
-#   1. old-behaviour: the walker under --prune-frac 0 --no-prefer-majority --no-emit-alts, with
-#      the primary haplotype checked against bench/golden/*.primary.fasta. These fixtures
-#      predate 0.1.0's defaults, which is why the flags turn those defaults off.
-#   2. default-flag: the walk with no flags at all, with every output it writes checked against
-#      bench/golden/default/. Added 2026-11-13; see the second block below for what it covers
-#      and, importantly, what it does not.
+#   1. old-behaviour: the walker under --prune-frac 0 --no-prefer-majority, with the primary
+#      haplotype as reconstructed (--reconstructed) checked against
+#      bench/golden/*.primary.fasta. These fixtures predate 0.1.0's defaults, which is why the
+#      flags turn those defaults off.
+#   2. default-flag: the walk with no flag that changes a result, and every output it can
+#      write asked for and checked against bench/golden/default/. Added 2026-11-13; see the
+#      second block below for what it covers and, importantly, what it does not.
+#
+# Set 1 passes --allow-empty, which changes the exit status and nothing else: SRR8209082's
+# unpruned primary carries two single-base insertions, so it is flagged as a frameshift, its
+# alignment holds the reference row alone, and without the flag that is exit 1. An accession
+# that errors still fails the run. Set 2 does not pass it: all three are clean there, and an
+# alignment that came out empty would be a regression.
 #
 # Requires GraphAligner on PATH and network access to the Logan S3 bucket, so this is NOT part of
 # the offline every-push CI (.github/workflows/ci.yml). It runs in its own workflow,
@@ -55,8 +62,9 @@ command -v GraphAligner >/dev/null || { echo "FAIL: GraphAligner not on PATH"; e
 # The `u/` objects are NOT immutable: a 5,000-key sample found 3.1% rewritten since the
 # 2024-03 bulk load. A warm cache can therefore hold bytes the bucket no longer serves, which
 # is a feature here, since the gate wants the inputs it was captured against, but is not a safe
-# assumption anywhere else. The summary's per-record `payload.sha256` is gated, so a cache that
-# disagrees with the fixture fails rather than passing silently.
+# assumption anywhere else. The accession table's `sha256` column and the summary's
+# `inputs.objects.sha256` are gated, so a cache that disagrees with the fixture fails rather
+# than passing silently.
 CACHE_ARG=()
 if [ -n "${LOGAN_UNITIGS_CACHE:-}" ]; then
   mkdir -p "$LOGAN_UNITIGS_CACHE" || { echo "FAIL: cannot create $LOGAN_UNITIGS_CACHE"; exit 1; }
@@ -85,9 +93,11 @@ run_primary() {  # acc query -> rc
   # command runs, so `local acc="$1" log="$WORK/$acc.log"` would expand $acc to whatever the
   # CALLER last left in it, not to "$1".
   local log="$WORK/$acc.log"
-  "$WALKER" -a "$acc" -q "$ROOT/$query" -o "$WORK/$acc" -f "$WORK/$acc/recon.fasta" \
+  mkdir -p "$WORK/$acc"
+  "$WALKER" -a "$acc" --ref "$ROOT/$query" -o "$WORK/$acc/aln.fasta" \
+    --reconstructed "$WORK/$acc/recon.fasta" \
     ${CACHE_ARG[@]+"${CACHE_ARG[@]}"} \
-    --prune-frac 0.0 --no-prefer-majority --no-emit-alts >"$log" 2>&1
+    --prune-frac 0.0 --no-prefer-majority --allow-empty >"$log" 2>&1
   local rc=$?
   grep -v '^>' "$WORK/$acc/recon.fasta" 2>/dev/null | tr -d '\n ' > "$WORK/$acc.got"
   return $rc
@@ -111,8 +121,8 @@ GATES=(
 for g in "${GATES[@]}"; do
   set -- $g; acc="$1"; query="$2"; golden="$3"
   if ! run_primary "$acc" "$query"; then
-    # Since logan-walker exits non-zero when nothing reconstructed, this catches the fetch
-    # and GraphAligner failures that would otherwise masquerade as a golden mismatch.
+    # logan-walker exits non-zero when an accession errors, so this catches the fetch and
+    # GraphAligner failures that would otherwise masquerade as a golden mismatch.
     echo "ERROR $acc  (walker exited non-zero: a run failure, NOT a walk regression)"
     show_log "$acc"
     fails=$((fails+1))
@@ -129,13 +139,15 @@ done
 
 # --- default-flag gates: the walk every user actually runs ---
 #
-# The gate above gives up three of the walk's four shaping steps on purpose, to reproduce the
+# The gate above gives up two of the walk's shaping steps on purpose, to reproduce the
 # pre-0.1.0 behaviour its fixtures were captured under: it passes --prune-frac 0
-# --no-prefer-majority --no-emit-alts and compares only the bare primary sequence. So the
-# prune/realign acceptance, variants::prefer_majority, and the alt, VCF and SNV-table writers
-# have no end-to-end check in that set. These fixtures close that: they are the default walk's
-# own outputs, captured 2026-11-13 with --emit-vcf --emit-snv-table under GraphAligner 1.0.17b
-# at graphaligner_threads=1 (the default).
+# --no-prefer-majority and compares only the bare primary sequence. So the prune/realign
+# acceptance, variants::prefer_majority, the placement on the reference grid, the clean
+# rules, and every writer but one have no end-to-end check in that set. These fixtures close
+# that: they are the default walk's own outputs under GraphAligner 1.0.17b at
+# graphaligner_threads=1 (the default). The reconstructed primaries, the alternatives and the
+# bubbles are the 2026-11-13 capture; the alignment, the per-accession and flagged FASTAs, the
+# accession table, the SNV table and the summaries were captured 2026-12-03 for 0.2.0.
 #
 # SRR8209082 IS gated here, unlike in the old-behaviour set above. That is not an inconsistency:
 # the header explains that its route is stabilised BY the default pruning, which the gate above
@@ -144,8 +156,9 @@ done
 # deterministic on a graph this size with more than one thread. If this flaps in CI, move it to
 # the informational section below rather than deleting the gate.
 #
-# No normalisation is needed. The VCF carries no ##fileDate and no command line, and the FASTA
-# headers hold only walk statistics, so every file here is byte-comparable as written.
+# Only the summary and the accession table are normalised (see cmp_masked). The VCF carries no
+# ##fileDate and no command line, and the FASTA headers hold only walk statistics, so every
+# other file here is byte-comparable as written.
 
 # Compare one produced file against its fixture. A missing fixture means the file must NOT
 # exist: ERR2028820 and SRR12363134 recover no SNPs, so an appearing VCF is a real change.
@@ -196,34 +209,35 @@ cmp_bubbles() {  # got tag
   fi
 }
 
-# summary.json is gated with its volatile fields masked: the clock, the paths, and the
-# versions under test (bench/mask_summary.py says exactly which, and why). Everything that
-# describes the WALK is gated, including every count in `discards` and `cohort`, which is the
-# point: on stderr alone, nothing could regress them visibly.
-cmp_summary() {  # got fixture label
-  local got="$1" fixture="$2" label="$3"
+# The summary and the accession table are gated with their volatile fields masked: the clock,
+# the paths, the versions under test, and where each object was read from
+# (bench/mask_summary.py says exactly which, and why). Everything that describes the WALK is
+# gated, including every count in `discards` and `cohort` and every other column of the
+# table, which is the point: on stderr alone, nothing could regress them visibly.
+cmp_masked() {  # got fixture label [--table]
+  local got="$1" fixture="$2" label="$3" mode="${4:-}"
   if [ ! -e "$fixture" ]; then
     echo "  WARN $label  (no fixture; not gated)"
     return
   fi
   if [ ! -e "$got" ]; then
-    echo "  FAIL $label  (fixture exists, but the walker wrote no summary)"
+    echo "  FAIL $label  (fixture exists, but the walker wrote nothing)"
     fails=$((fails+1))
     return
   fi
   local a="$WORK/.mask.got.$$" b="$WORK/.mask.want.$$"
-  if ! python3 "$ROOT/bench/mask_summary.py" "$got" > "$a" 2>"$a.err"; then
-    echo "  FAIL $label  (could not mask the produced summary: $(head -n 1 "$a.err"))"
+  if ! python3 "$ROOT/bench/mask_summary.py" $mode "$got" > "$a" 2>"$a.err"; then
+    echo "  FAIL $label  (could not mask what the walker wrote: $(head -n 1 "$a.err"))"
     fails=$((fails+1)); rm -f "$a" "$a.err"; return
   fi
-  if ! python3 "$ROOT/bench/mask_summary.py" "$fixture" > "$b" 2>"$b.err"; then
+  if ! python3 "$ROOT/bench/mask_summary.py" $mode "$fixture" > "$b" 2>"$b.err"; then
     echo "  FAIL $label  (could not mask the fixture: $(head -n 1 "$b.err"))"
     fails=$((fails+1)); rm -f "$a" "$b" "$a.err" "$b.err"; return
   fi
   if cmp -s "$a" "$b"; then
-    echo "  PASS $label  (masked summary identical)"
+    echo "  PASS $label  (identical once masked)"
   else
-    echo "  FAIL $label  (masked summary differs)"
+    echo "  FAIL $label  (differs once masked)"
     diff -u "$b" "$a" | head -n 20 | sed 's/^/    | /'
     fails=$((fails+1))
   fi
@@ -240,11 +254,12 @@ for g in "${DEFAULT_GATES[@]}"; do
   set -- $g; acc="$1"; query="$2"; tag="$3"
   d="$WORK/def-$tag"
   mkdir -p "$d"
-  # Default flags throughout: the only additions are the two writers that are off by default,
-  # because an output that is never produced cannot be gated.
-  "$WALKER" -a "$acc" -q "$ROOT/$query" -o "$d" -f "$d/primary.fasta" \
-    ${CACHE_ARG[@]+"${CACHE_ARG[@]}"} \
-    --emit-vcf --emit-snv-table >"$d/run.log" 2>&1
+  # No flag here changes a result. Every output is asked for, because one that is never
+  # written cannot be gated, and each takes the name derived from -o.
+  "$WALKER" -a "$acc" --ref "$ROOT/$query" -o "$d/aln.fasta" \
+    --per-accession --flagged --accession-table --reconstructed --alts --bubbles --snv-table \
+    --vcf-dir "$d" \
+    ${CACHE_ARG[@]+"${CACHE_ARG[@]}"} >"$d/run.log" 2>&1
   if [ $? -ne 0 ]; then
     echo "  ERROR $tag  (walker exited non-zero: a run failure, NOT a walk regression)"
     echo "    --- last 5 lines of $tag run.log ---"
@@ -253,14 +268,16 @@ for g in "${DEFAULT_GATES[@]}"; do
     continue
   fi
   F="$ROOT/bench/golden/default/$tag"
-  cmp_fixture "$d/primary.fasta"        "$F.primary.fasta" "$tag primary"
-  cmp_fixture "$d/alt_haplotypes.fasta" "$F.alts.fasta"    "$tag alts"
-  cmp_fixture "$d/snvs.tsv"             "$F.snvs.tsv"      "$tag snvs"
-  cmp_fixture "$d/$acc.vcf"             "$F.vcf"           "$tag vcf"
-  cmp_bubbles "$d/bubbles.json"         "$tag"
-  # The summary names the walk's own query stem, which is the query file's stem.
-  qstem="$(basename "$query")"; qstem="${qstem%.*}"
-  cmp_summary "$d/$qstem.summary.json"  "$F.summary.json"  "$tag summary"
+  cmp_fixture "$d/aln.fasta"               "$F.msa.fasta"        "$tag alignment"
+  cmp_fixture "$d/aln.accessions.fasta"    "$F.accessions.fasta" "$tag per-accession"
+  cmp_fixture "$d/aln.flagged.fasta"       "$F.flagged.fasta"    "$tag flagged"
+  cmp_fixture "$d/aln.reconstructed.fasta" "$F.primary.fasta"    "$tag reconstructed"
+  cmp_fixture "$d/aln.alts.fasta"          "$F.alts.fasta"       "$tag alts"
+  cmp_fixture "$d/aln.snvs.tsv"            "$F.snvs.tsv"         "$tag snvs"
+  cmp_fixture "$d/$acc.vcf"                "$F.vcf"              "$tag vcf"
+  cmp_bubbles "$d/aln.bubbles.json"        "$tag"
+  cmp_masked  "$d/aln.accessions.tsv"      "$F.accessions.tsv"   "$tag accession table" --table
+  cmp_masked  "$d/aln.summary.json"        "$F.summary.json"     "$tag summary"
 done
 
 # --- informational: SRR8209082 / HIV-1 pol (not gated) ---

@@ -21,8 +21,13 @@ pub enum Error {
     Parse { accession: String, detail: String },
     /// GraphAligner exited non-zero or was killed by a signal.
     GraphAligner { accession: String, detail: String },
-    /// Bad CLI input.
+    /// The command line is wrong, or names something the inputs do not hold. Exit 2, and
+    /// the message is shown under the usage line.
     Usage(String),
+    /// An input could not be read or is not what it should be. Exit 1.
+    Input(String),
+    /// A program the walker runs is missing or will not start. Exit 127.
+    Tool(String),
     /// Logan holds no unitigs for this accession. A property of the data, like finding no
     /// anchors, not a failure of the run.
     ///
@@ -54,7 +59,7 @@ pub enum Error {
     /// be confused with a run that produced none.
     ///
     /// Its own exit code (4) for that reason: 1 means nothing was reconstructed and 3 means
-    /// nothing worked at all, while here `<query>.skipped.tsv` and the FASTA are both real and
+    /// nothing worked at all, while here the accession table and the alignment are both real and
     /// a wrapper may want to keep them. Until 0.2.0 this case exited 0, so a 5,000-accession
     /// run in which 8 accessions panicked reported success to the scheduler that launched it.
     SomeErrored { total: usize, success: usize, errors: usize },
@@ -71,12 +76,22 @@ impl Error {
         }
     }
 
-    /// Process exit code: 3 when every accession errored, 1 for everything else.
+    /// Process exit code, as the help's EXIT STATUS lists them.
     pub fn exit_code(&self) -> u8 {
         match self {
+            Error::Usage(_) => 2,
             Error::AllErrored { .. } => 3,
             Error::SomeErrored { .. } => 4,
+            Error::Tool(_) => 127,
             _ => 1,
+        }
+    }
+
+    /// The same failure as a fault of the command line: for a value that came from a flag.
+    pub fn on_the_command_line(self) -> Error {
+        match self {
+            Error::Input(m) => Error::Usage(m),
+            e => e,
         }
     }
 }
@@ -95,7 +110,7 @@ impl fmt::Display for Error {
             Error::GraphAligner { accession, detail } => {
                 write!(f, "[{accession}] GraphAligner failed: {detail}")
             }
-            Error::Usage(m) => write!(f, "usage error: {m}"),
+            Error::Usage(m) | Error::Input(m) | Error::Tool(m) => write!(f, "{m}"),
             Error::NoLoganData { accession } => {
                 write!(f, "[{accession}] no Logan unitigs for this accession")
             }
@@ -104,15 +119,16 @@ impl fmt::Display for Error {
             }
             Error::NothingReconstructed { total, errors: 0 } => write!(
                 f,
-                "0/{total} accessions reconstructed, and none errored: nothing was found \
-                 (see the log above for why). Pass --allow-empty if an empty result is \
+                "0/{total} accessions are in the alignment, and none errored: nothing was \
+                 found, or what was found was flagged or unplaced (see the log above, or ask \
+                 for --accession-table). Pass --allow-empty if an empty alignment is \
                  acceptable here"
             ),
             Error::NothingReconstructed { total, errors } => write!(
                 f,
-                "0/{total} accessions reconstructed, and {errors} of them failed with an \
-                 error (see the log above). --allow-empty accepts accessions where nothing \
-                 was found, not errors"
+                "0/{total} accessions are in the alignment, and {errors} of them failed with \
+                 an error (see the log above). --allow-empty accepts an empty alignment, not \
+                 errors"
             ),
             Error::AllErrored { total } => write!(
                 f,
@@ -121,10 +137,10 @@ impl fmt::Display for Error {
             ),
             Error::SomeErrored { total, success, errors } => write!(
                 f,
-                "{success}/{total} accessions reconstructed, but {errors} of them failed with \
-                 an error (see the log above and the skipped table). The output that was \
-                 produced is still written; an accession that errored is a failure of the run, \
-                 not a thing that was not found, so this is not exit 0"
+                "{success}/{total} accessions are in the alignment, but {errors} failed with \
+                 an error (see the log above; --accession-table lists them). The output that \
+                 was produced is still written; an accession that errored is a failure of the \
+                 run, not a thing that was not found, so this is not exit 0"
             ),
             Error::FetchIncomplete { total, errors, negatives } => {
                 write!(f, "{} of {total} accessions were not cached", errors + negatives)?;

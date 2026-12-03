@@ -95,7 +95,7 @@ jobs:
           data="$RUNNER_TEMP/logan"
           printf 'ERR2028820\nSRR8209082\n' > "$RUNNER_TEMP/accessions.txt"
           target/release/logan-walker --fetch-only -l "$RUNNER_TEMP/accessions.txt" \
-            --unitigs-cache "$data" -o "$RUNNER_TEMP/fetch"
+            --unitigs-cache "$data" -o "$RUNNER_TEMP/fetch.summary.json"
           zstd -dc "$data/ERR2028820.unitigs.fa.zst" > "$RUNNER_TEMP/ERR2028820.unitigs.fa"
           LOGAN_TEST_ZST="$data/ERR2028820.unitigs.fa.zst" LOGAN_TEST_DIR="$data" \
             LOGAN_TEST_PLAIN="$RUNNER_TEMP/ERR2028820.unitigs.fa" \

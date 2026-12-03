@@ -1,73 +1,85 @@
-# Summary outputs: one contract for every stage
+# Summary outputs: one contract for every tool
 
-Every stage of the suite writes a summary. Until 0.2.0 each one was written independently, so
-two summaries from the same run shared no keys, no file-naming convention and no idea of what
-belongs in a summary at all. This document is the contract they now share.
+Every tool in the suite (`stratify`, `walk`, `tile`, `sieve`) writes a summary beside its
+primary output. This document is the contract those summaries share.
 
-It is normative. A new stage implements this; it does not invent a shape.
+It is normative. A new tool implements this; it does not invent a shape. The Python tools
+write through `src/disassembler/summary.py`, and `walker/src/io/output.rs` is the same contract
+on the Rust side.
 
 ## Why this exists
 
-Three findings from the 0.2.0 audit, each verified in code:
+Three findings from the 0.2.0 audit, each verified in code at the time:
 
 **The machine-readable summary was a strict subset of stdout, and the part dropped was the part
-about what went wrong.** `tile` counts `n_malformed`, `n_other_query` and
-`n_qlen_mismatch`, prints all three and records none. `harvest` counts `n_failed`, `n_empty`
-and `n_bad_target`, prints all three and records none. The walker prints a full variant
-rejection breakdown and a majority-correction count and records neither. A run that silently
-discarded most of its input and a clean run produced summaries that looked the same.
+about what went wrong.** The tiler counted malformed rows, rows for another query and length
+mismatches, printed all three and recorded none. The walker printed a full variant rejection
+breakdown and a majority-correction count and recorded neither. A run that silently discarded
+most of its input and a clean run produced summaries that looked the same.
 
 **The two pathways disagreed arbitrarily.** The walker summary carried full provenance
-(versions, references, 19 settings) and no population statistics. The tiler summary carried
+(versions, references, settings) and no population statistics. The tiler summary carried
 quantiles, tiers and entropy and no provenance at all: not its own version, not the input
-identity, not one of the eight flags that change its answer. Neither difference was a
-considered decision.
+identity, not one of the flags that change its answer. Neither difference was a considered
+decision.
 
 **Summaries carried unbounded data.** Measured on three real runs, between 50.1% and 71.4% of a
-walker summary was embedded haplotype sequence, a verbatim second copy of
-`reconstructed.fasta`. Extrapolated to a 20,000-accession run that is roughly 130 MB of JSON,
-about 67 MB of it duplicate FASTA.
+0.1.x walker summary was embedded haplotype sequence, a second copy of the FASTA. A first
+attempt at a fix kept one small record per accession, and that still grew without limit: the
+tiler's summary for 8,395 accessions was 2.76 MB, and a 20,000-accession walker run would have
+written about 23 MB of JSON that nobody reads as JSON.
 
 ## The four rules
 
 1. **One shape.** The top-level blocks below appear in every summary, in this order, with these
-   names. A difference between two summaries means a real difference between the stages.
-2. **Bounded by construction.** A summary holds run-level facts plus one small row per unit of
-   work. It never holds sequence, and never holds anything that scales with variants, unitigs,
-   HSPs or bubbles. The ceiling is **1 KB per record**, measured, with sub-objects on one line
-   and the ones that did not run omitted entirely.
+   names. A difference between two summaries means a real difference between the tools.
+2. **Nothing that scales with the cohort.** A summary holds run-level facts: what ran, on
+   what, with which settings, how it ended, what was discarded and why, and statistics over
+   the result. It holds nothing per accession, per haplotype, per variant or per row, and no
+   sequence. It is a few kilobytes whether the run covered one accession or five million. What
+   does scale with the cohort is a table or a FASTA, written on request (see
+   [What is a separate file](#what-is-a-separate-file)).
 3. **Everything printed is also recorded.** If a line goes to stdout or stderr describing a
-   decision, a rejection or a discard, it has a field in the summary. A reader of the summary
-   alone must be able to reconstruct what the operator saw.
-4. **A summary is always written**, including on failure, with a status naming what failed.
-   Absence of the file is never the error signal. One exception: a stage that exits
-   `EX_TEMPFAIL` because its input is not ready yet writes nothing, because no run was
-   attempted and the caller is expected to retry.
+   decision, a rejection or a discard, it has a count in the summary. A reader of the summary
+   alone must be able to tell how much was discarded and for which reasons.
+4. **A summary is always written**, including on failure, with a status that says so.
+   Absence of the file is never the error signal. The exceptions are the cases where no run
+   was attempted: a command line that could not be understood (exit 2), a required program
+   that is missing or too old (exit 127), and an input that is not ready yet (exit 75, where
+   the caller is expected to retry). `walk` has one more: it checks its reference and its
+   accession input before it starts, and a fault in either ends it there (exit 1), with the
+   reason on stderr and no summary.
+
+   Every tool takes `--no-summary`, which turns the file off for that run, failures
+   included. A summary an earlier run left at the same name is removed when the run
+   succeeds, so it cannot be read as describing the new output.
 
 ## The schema
 
 ```jsonc
 {
-  "schema": 2,
+  "schema": 3,
 
   "tool": {
     "name": "logan-walker",
     "version": "0.2.0",
-    "disassembler": "0.2.0",          // null when the stage runs standalone
-    "external": [                      // every external binary whose version changes results
-      {"name": "GraphAligner", "version": "1.0.17b", "path": "/opt/conda/bin/GraphAligner"}
+    "disassembler": "0.2.0",          // null when the binary is run on its own
+    "external": [                      // every external program whose version changes results
+      {"name": "GraphAligner", "version": "GraphAligner bioconda 1.0.17b-",
+       "path": "/opt/conda/bin/GraphAligner"}
     ]
   },
 
   "inputs": {
-    "references": [                    // null for a stage with no reference
+    "references": [                    // null for a tool with no reference
       {"id": "PfCRT", "length": 1275, "sha256": "..."}
     ],
     "source": {
-      "kind": "s3",                    // s3 | file | galaxy | stdin | cache
-      "id": "s3://logan-pub/u/",       // URI, path, or Galaxy dataset id
+      "kind": "s3",                    // s3 | cache | cache+s3 | file | galaxy | stdin
+      "id": "https://logan-pub.s3.amazonaws.com/u/",   // URI, path, or Galaxy dataset id
       "n_requested": 50                // units of work asked for, before any filtering
     }
+    // plus what the tool needs to identify its input; see "Per-tool contents"
   },
 
   "settings": { },                     // every flag that changes the answer, nothing else
@@ -75,260 +87,243 @@ about 67 MB of it duplicate FASTA.
   "run": {
     "status": "ok",                    // ok | partial | failed
     "exit_code": 0,
-    "started": "2026-11-15T09:12:44Z",
+    "started": "2026-12-03T09:12:44Z",
     "wall_seconds": 182.437,
-    "stage_seconds": { },              // the stage's own internal phases; a phase that no
-                                       // longer exists reports 0 rather than disappearing,
-                                       // so two schema-1 summaries have the same keys
-    "n_records": 50,
-    "n_ok": 45
+    "stage_seconds": { },              // the tool's own internal phases, summed over units
+    "outputs": ["alignment", "accession_table"],   // walker: which files this run wrote
+    "n_records": 50,                   // units of work the run took on
+    "n_ok": 45                         // units that reached the primary output
+    // "error": "..."                  // Python tools, when the run failed
   },
 
   "discards": { },                     // every rejection, keyed by reason, counts only
 
-  "cohort": { },                       // population statistics; omitted where meaningless
-
-  "records": [                       // one small row per unit of work
-    {
-      "acc": "SRR8209082",
-      "status": "success",
-      "payload": {                     // what this unit of work was built from
-        "source": "s3",                // s3 | cache | none
-        "bytes": 1861058,
-        "sha256": "...",               // of the bytes as read
-        "etag": "d2dd288b238c...",     // live fetches only
-        "last_modified": "2024-03-31T17:38:36Z",
-        "fetched_at": "2026-11-16T16:47:50Z"
-      }
-    }
-  ]
+  "cohort": { }                        // statistics over the result; omitted where meaningless
 }
 ```
 
 ### `tool`
 
-What produced this file. `external` carries any binary whose version changes the result:
-GraphAligner for the walker, MAFFT and FastTree for `msa`, `l1_pipeline_serial` for `sieve`.
-Record the resolved path as well as the version, because the version alone does not say which
-of several installed copies ran.
+What produced this file. `external` carries any program whose version changes the result:
+GraphAligner for the walker, `kmer-diversity-sieve` for `sieve`. The resolved path is recorded
+as well as the version, because the version alone does not say which of several installed
+copies ran. `disassembler` is the Python package's version; `disassembler walk` passes it to
+the walker, which reports `null` when it is run directly.
 
 ### `inputs`
 
 What was consumed. `source.n_requested` is the count asked for, before any filtering, so
 `n_requested` minus `run.n_records` is itself a discard that has to be explained in `discards`.
-Reference sequences are identified by sha256, not by file path, because a path does not travel
-between machines and a renamed or edited reference must not look identical.
+Reference sequences are identified by sha256 (of the uppercase sequence, no header, no line
+breaks), not by file path, because a path does not travel between machines and a renamed or
+edited reference must not look identical.
 
-`source` describes the run. It cannot describe a single unit of work, because a run with a
+`source` describes the run. It cannot describe a single unit of work: a walker run with a
 cache and no `--offline` reports `cache+s3` while each accession came from exactly one of the
-two. That is what `records[].payload` is for.
+two. Where each object came from is a column of the walker's accession table.
+
+The walker adds two members:
+
+- `grid`: the id of the reference whose coordinates the alignment, the SNV table and the VCFs
+  use (`--grid-ref`, by default the first reference).
+- `objects`: `{"n", "bytes", "sha256"}`, the Logan objects the run read. `sha256` is one
+  digest over all of them: the sha256 of the lines `<accession>\t<object sha256>\n`, sorted by
+  accession. It does not depend on list order, and it can be recomputed from the accession
+  table's `accession` and `sha256` columns.
+
+The digest matters because the Logan objects at `logan-pub.s3.amazonaws.com/u/` are
+unversioned and mutable, and they do get replaced. A 5,000-key sample across five key ranges on
+2026-11-16 found 3.1% of objects rewritten since the 2024-03 bulk load, in waves dated
+2025-12-10, 2025-12-14 and 2026-02-08. Without a recorded digest, a rerun after an upstream
+regeneration produces different results with no detectable difference in any output. With it,
+two summaries say whether two runs read the same bytes, and the two accession tables say which
+accession changed.
 
 ### `settings`
 
 Every flag that changes the answer, and nothing that does not. Workers, timeouts, output paths
-and verbosity are excluded by design: they change cost, not results. The walker's existing
-19-key block is the model. A new flag that changes results and is not added here is a bug.
+and verbosity are excluded by design: they change cost, not results. Which outputs were
+written is not a setting either; the walker lists them under `run.outputs`. A new flag that
+changes results and is not added here is a bug.
+
+Facts the tool derived from its input and then acted on are recorded here too, since they
+change the answer as a flag would: `reference_is_cds` and `reference_terminal_stop` in `walk`
+and `tile` say whether the frame and stop rules were applied.
 
 ### `run`
 
-`status` is `ok` when every unit of work succeeded, `partial` when some did and some did not,
-and `failed` when the stage could not do its job at all. A `failed` summary still carries
-`tool`, `inputs` and `settings`, plus an `error` string saying what failed, so a failed run is
-diagnosable from the summary alone.
+`status` and `exit_code` answer different questions.
+
+`status` is about yield. For `walk` and `tile`, whose unit of work is an accession, it is `ok`
+when every accession reached the alignment, `partial` when some did, and `failed` when none
+did. For `stratify` and `sieve`, whose job is to select, an input that was not selected is not
+a failure: `status` is `ok` when the run exited 0 and `failed` otherwise.
+
+A tool that could not do its job at all reports `failed` and still writes `tool`, `inputs` and
+`settings`, so a failed run is diagnosable from the summary alone. The Python tools add an
+`error` string saying what failed. The walker has no run-level error to report once it is
+running: an accession that errored is counted in `discards.accessions.error`, and its message
+is in the accession table's `detail` column and on stderr.
+
+`exit_code` is what the process returned, from one table shared by all four tools:
+
+| code | meaning |
+|---|---|
+| 0 | success |
+| 1 | the run failed (bad input, an I/O error), or its output is empty and `--allow-empty` was not given |
+| 2 | the command line could not be understood, or asks for something the input cannot give |
+| 3 | every accession failed with an error (`walk`) |
+| 4 | the output was written, but at least one accession failed with an error (`walk`) |
+| 75 | the input is not ready yet; try again later (`tile -d` on a Galaxy dataset still being produced) |
+| 127 | a required program is missing or too old: the walker or sieve binary, or GraphAligner under `walk` |
+| 128+N | an external program was killed by signal N (`sieve`) |
+
+Each tool's `--help` ends with the rows it can return, in these words. A usage error (2) is
+printed under the tool's usage line; every other failure is one line,
+`disassembler <tool>: error: <what went wrong>`.
+
+`--allow-empty` means one thing everywhere: an empty primary output exits 0 instead of 1. It
+never forgives an error, and it does not change `status`, so a run whose alignment holds the
+reference row alone reports `"status": "failed"` beside `"exit_code": 0` under that flag. For
+`walk` and `tile` the primary output is the collapsed alignment, so a run in which every
+accession was flagged is an empty one.
 
 ### `discards`
 
-Counts only, keyed by reason, flat where possible. Every reason the stage can reject something
-for appears, including the ones that are zero, so that a consumer can tell "none of these
-happened" from "this version did not measure it".
+Counts only, keyed by reason. Every reason the tool can reject something for appears,
+including the ones that are zero, so that a consumer can tell "none of these happened" from
+"this version did not measure it".
 
 ### `cohort`
 
-Population statistics over whatever the stage produced: quantiles, counts of distinct outputs,
-diversity. Omitted by a stage with no population to describe.
+Statistics over whatever the tool produced: counts of distinct outputs, quantiles, diversity.
+Everything in it is bounded by a constant. Where a tool shows examples (the tiler's ten most
+frequent haplotypes, each with up to ten sample accessions), the number shown is fixed and
+does not grow with the run.
 
-### `records`
+## What is a separate file
 
-One row per unit of work: per accession, per target, per sequence. Sub-objects are written on
-one line each, and a record stays inside the per-record budget below. A record names its
-outputs rather than carrying them: a sequence appears as `seq_sha256` and `length`, never as
-`seq`.
+Anything that scales with the run is a file of its own. Each tool has one default output, named
+by `-o FILE`, and writes the rest only when asked. A flag given without a path takes a name
+derived from `-o`; see [File naming](#file-naming).
 
-#### `records[].payload`
+| tool | default (`-o`) | on request |
+|---|---|---|
+| `stratify` | the accession list | `--filtered-table`: the LexicMap rows of the chosen accessions |
+| `walk` | the collapsed alignment, reference row first | `--per-accession`, `--flagged`, `--accession-table`, `--reconstructed`, `--alts`, `--bubbles`, `--snv-table`, `--vcf-dir DIR` |
+| `tile` | the collapsed alignment, reference row first | `--per-accession`, `--flagged`, `--accession-table`, `--catalogue`, `--a2m` |
+| `sieve` | the promoted records | none |
 
-What the unit of work was built from, as opposed to what the stage made of it. Always present,
-including as `{"source": "none"}` when no bytes were read, so that "nothing to record" and
-"this version does not record it" stay different answers. Absent members are omitted rather
-than written as null.
-
-| member | meaning |
-|---|---|
-| `source` | `s3`, `cache`, or `none` when no bytes were read |
-| `bytes` | size as read. Also set on a `too_large` skip: from `Content-Length` when the object was refused before transfer, and from the object itself when the refusal came later, such as a parsed graph over its memory budget |
-| `sha256` | digest of the bytes exactly as read |
-| `etag` | the object's `ETag`, quotes stripped, when a live fetch supplied one |
-| `last_modified` | the object's `Last-Modified`, normalised to `YYYY-MM-DDTHH:MM:SSZ` |
-| `fetched_at` | when this run read the object. Absent for a cache hit, whose bytes may predate the run by any amount |
-
-`sha256` is the member that works on every path, because it comes from the bytes rather than
-from the transport: a cache hit and an `--offline` run have no response to take headers from.
-`etag` and `last_modified` are recorded in addition when they exist, because they are
-comparable with what the bucket serves today.
-
-This matters because the Logan objects at `logan-pub.s3.amazonaws.com/u/` are unversioned and
-mutable, and they do get replaced. A 5,000-key sample across five key ranges on 2026-11-16
-found 3.1% of objects rewritten since the 2024-03 bulk load, in waves dated 2025-12-10,
-2025-12-14 and 2026-02-08. Without a recorded digest, a rerun after an upstream regeneration
-produces different results with no detectable difference in any output.
-
-## The size budget
-
-| what | rule |
-|---|---|
-| run-level blocks | O(1), about 2 KB |
-| `records[]` | O(units of work), 1 KB each |
-| anything O(variants), O(unitigs), O(HSPs), O(bubbles) | **not in the summary** |
-
-Measured on a real walker record (ERR2028820 against PfCRT, with the variant, prune, timing
-and payload sub-objects all populated): **about 1.3 KB**, against roughly 4.9 KB for the same
-record in 0.1.1. `payload` accounts for about 170 bytes of that when every member is present,
-and about 30 when the bytes came from a cache. A record that produced nothing is far smaller,
-because a sub-object that did not run is omitted rather than written as null, and in a cohort
-like `bench/hiv1_50.txt` most records are of that kind. A 20,000-accession walker run therefore
-lands near 23 MB against 130 MB.
-
-Sequences are identified by `seq_sha256` (lowercase hex, sha256 of the uppercase sequence with
-no header and no line breaks). This answers every question the old `seq` field was used for:
-equality between runs, counting distinct outputs, and joining a record to its FASTA entry.
-`--summary-seqs` restores the literal sequence for a caller that genuinely needs it.
-
-## What stays a separate file
-
-A file, not a summary field, when it scales with something other than the unit of work:
-
-| file | why |
-|---|---|
-| `reconstructed.fasta`, `alt_haplotypes.fasta` | sequence |
-| `<prefix>.clean.haplotypes.tsv` | carries a sequence per haplotype |
-| `bubbles.json` | 3,632 bubbles for a single accession, about 1 MB |
-| `snvs.tsv`, per-accession VCFs | scales with variants times accessions |
-| `<target>.scores.json` | scales with accessions times targets |
-
-Each of these has a **count** in `records[]`. The file holds the data; the summary holds the
-shape of it.
-
-Conversely, a per-unit table small enough to obey the size rule belongs **in** the summary,
-not beside it. `<prefix>.cohort_ledger.tsv` is nine short columns per accession, so it becomes
-`records[]`, and the TSV itself is demoted to an opt-in rendering behind `--cohort-ledger`:
-writing it by default put every accession on disk twice. `<prefix>.flagged.tsv` was a strict
-subset of that ledger and is removed outright.
-
-That is the general rule for a file the summary now subsumes. If something downstream wants
-the tabular form, it stays available behind a flag and must carry exactly the same rows, which
-is a thing to test; it does not stay on by default.
+**The accession table is where per-accession data lives.** `walk --accession-table` and
+`tile --accession-table` write one row per accession, in input order, including the ones that
+produced nothing, with the reason. It is the record of what was run and what became of each
+accession, and it joins to the alignment through `haplotype_id`. The two tables share the
+column names `accession`, `status`, `haplotype_id`, `indels`, `n_stops` and `stop_codons` and
+the vocabulary of `status`. The walker's table also carries each object's `source`, `bytes`,
+`sha256` and `etag`, which is what `inputs.objects` summarises.
 
 ## File naming
 
-`<stem>.summary.json`, beside the stage's other outputs. This retires four conventions:
-`summary.json`, `bins_summary.json`, `<prefix>.summary.json` and
-`<query stem>_walker_summary.json`.
+`-o FILE` names the primary output. Every other file a run writes is named after it, by
+replacing its final extension:
+
+| `-o erg11.fasta` gives | |
+|---|---|
+| `erg11.summary.json` | the summary, always |
+| `erg11.accessions.tsv` | `--accession-table` |
+| `erg11.accessions.fasta` | `--per-accession` |
+| `erg11.flagged.fasta` | `--flagged` |
+| `erg11.haplotypes.tsv`, `erg11.a2m` | `tile --catalogue`, `tile --a2m` |
+| `erg11.reconstructed.fasta`, `erg11.alts.fasta`, `erg11.bubbles.json`, `erg11.snvs.tsv` | `walk --reconstructed`, `--alts`, `--bubbles`, `--snv-table` |
+| `erg11.filtered.tsv` | `stratify --filtered-table` |
+
+A flag given with a path writes there instead. Two outputs on one path, or an output over an
+input, is a usage error. Under `walk --fetch-only`, which has no alignment, `-o` names the
+summary itself, and without `-o` the summary is `<unitigs-cache>/fetch.summary.json`.
+
+## The size of a summary
+
+Measured on real runs, with schema 3:
+
+| run | units of work | summary |
+|---|---|---|
+| `walk`, one accession (`SRR8209082` against HIV-1 *pol*) | 1 | 3.7 KB |
+| `tile`, *C. auris* ERG11 | 8,395 accessions | 8.5 KB (2.76 MB under schema 2) |
+| `stratify`, SARS-CoV-2 kmindex shards | 5,138,371 accessions | 1.7 KB |
+| `sieve`, the ERG11 alignment | 283 records | 1.1 KB |
+
+The walker's summary is the same size for one accession as for twenty thousand, because every
+member is a count, a quantile or a setting.
+
+Sequences are identified by `seq_sha256` wherever one is named (the accession tables, the
+reference list): lowercase hex, sha256 of the uppercase sequence with no header and no line
+breaks. This answers equality between runs, counting distinct outputs, and joining a row to its
+FASTA record.
 
 ## Stability
 
-`schema` is the contract. Within a major schema version, fields are only ever added, never
-renamed and never removed, and a consumer that does not recognise a field ignores it. A change
-that breaks a reader increments `schema`.
+`schema` is the contract. Within a schema version, fields are only ever added, never renamed
+and never removed, and a consumer that does not recognise a field ignores it. A change that
+breaks a reader increments `schema`.
 
-**0.2.0 writes schema 2.** Almost everything it changed was additive, but two changes are not,
-and the version exists to say so:
-
-- the walker's `n_bubbles`, and the per-record `bubbles` count, now count **allele sets**
-  rather than the (fork, merge) pairs an allele set was found between, so the same key returns
-  a different number for the same accession (`SRR8209082`: 3,632 under schema 1, 0 under
-  schema 2, after the floor change that went with it);
-- `no_links` is a new value of `status`, and a reader that switches over a closed set of
-  statuses does not know it.
-
-A schema-1 reader therefore keeps parsing a schema-2 summary and draws the wrong conclusion
-from it, which is the case the version number is for.
+**0.2.0 writes schema 3.** Schemas 1 and 2 were written only by development builds on the way
+to 0.2.0 and were never in a release; 0.1.x summaries carried no `schema` member at all. What
+separates 3 from 2 is one removal: `records[]`, the per-unit rows, is gone from every
+summary, and its content is in the accession tables.
 
 Summaries are byte-comparable between runs once the volatile fields are masked.
 `bench/mask_summary.py`, which `bench/check_golden.sh` runs before diffing, replaces:
 
 - `tool.version`, `tool.disassembler` and each `tool.external[].path`;
 - `inputs.source.id` and `inputs.source.kind`;
-- `run.started`, `run.wall_seconds` and `run.stage_seconds`;
-- per record, `timing` and `wall_seconds`, and in `payload` the `source`, `etag`,
-  `last_modified` and `fetched_at`.
+- `run.started`, `run.wall_seconds` and `run.stage_seconds`.
 
-Everything else is gated. `payload.bytes` and `payload.sha256` are deliberately not masked,
-because they are the input the run consumed and must not move; neither is
-`payload.revalidated`. Masking `tool.version` is what makes the fixtures survive a version
-bump, so the gate does not catch a version regression on its own; the version floor in
-`src/disassembler/resolve.py` is what does.
+With `--table` it masks a walker accession table instead: the `source` and `etag` columns,
+which differ between a cold fetch and a cached one.
 
-## Per-stage instantiation
+Everything else is gated. `inputs.objects`, and the table's `bytes` and `sha256`, are
+deliberately not masked, because they are the input the run consumed and must not move;
+neither is the table's `revalidated` column. Masking `tool.version` is what makes the fixtures
+survive a version bump, so the gate does not catch a version regression on its own; the
+version floors in `src/disassembler/resolve.py` are what do.
 
-| stage | `records[]` is | `cohort` carries | `discards` carries |
-|---|---|---|---|
-| `harvest` | one target | score quantiles | `failed`, `empty`, `bad_target` |
-| `stratify` | one target | selection rate | under-filled bins |
-| `walker` | one accession | cov and pident quantiles, distinct primaries, singleton rate | three groups: `accessions` (eight outcomes), `alleles` (seven reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) |
-| `tiler` | one accession (the former ledger row) | tiers, quantiles, entropy (raw, full-coverage and folded), top N | `malformed`, `other_query`, `qlen_mismatch`, and the flagged tiers |
-| `sieve` | one output haplotype | dedup ratio, admission rate | dedup drops, completeness-gate drops, table saturation |
-| `msa` | one row | rows in and out, length agreement | rows dropped or lengthened by MAFFT |
-| composites | one stage | none | which stage failed |
+## Per-tool contents
 
-### Composite manifests
-
-`reconstruct`, `from-kmindex` and `from-lexicmap` write a summary whose `records[]` is one entry
-per stage, each naming that stage's own summary file:
-
-```jsonc
-"records": [
-  {"stage": "harvest", "status": "ok", "wall_seconds": 31.2,
-   "summary": "cohort/harvest.summary.json"},
-  {"stage": "walker",  "status": "partial", "wall_seconds": 1821.9,
-   "summary": "out/pfcrt.summary.json"}
-]
-```
-
-A composite's `run.status` is the worst of its stages'. This is the only place a summary points
-at another summary, and it points by relative path so the set can be moved together.
-
-## Migration from schema 1 (0.2.0)
-
-- **`n_bubbles` and `records[].bubbles` count allele sets.** One two-allele site is one
-  record however many pairs of flanks it sits between, and each record lists them under
-  `flanks`. The gate also became depth-relative and moved after the prune, so the counts fall
-  on deep samples whatever a reader does with them. Comparisons of bubble counts across
-  schema versions are meaningless; within a version they are now a diversity signal rather
-  than a property of local topology.
-- **`status` can be `no_links`**: the unitig object carried no `L:` adjacency at all, so
-  nothing could be walked across unitigs. It is a negative like `no_path`, not an error, and
-  it is counted in `discards.accessions.no_links`.
-- Additive, listed here because consumers ask: `records[].variants` gained
-  `two_allele_sites` and `min_site_vaf`; `cohort` gained `mixed` and `bias_uncorrected`;
-  `records[]` gained `abundance_missing` (written only when non-zero), `majority_corrections`
-  and `minority_rescues`; haplotypes gained `ref_cov` and `ref_span`; the walker's `settings`
-  gained `prune_min_abund` and the tiler `settings` gained `min_conflict_hsp_bp`.
+| tool | unit of work | `inputs` adds | `discards` | `cohort` |
+|---|---|---|---|---|
+| `stratify` | one accession of the discovery output | `format` (what the input was recognised as), `records` (the kmindex records or LexicMap queries it held) | `bins.underfilled`; `accessions.not_selected`; `input`: what was dropped while reading | accessions available and selected, the score range, and per bin the requested, available and selected counts |
+| `walk` | one accession | `grid`, `objects` | three groups: `accessions` (eleven outcomes, among them `unplaced`, `flagged_frameshift` and `flagged_premature_stops`), `alleles` (eight reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) | reconstructed and clean counts, distinct haplotypes, wild-type count and fraction, entropy, coverage and identity quantiles, counts of alternatives, bubbles and SNV sites |
+| `tile` | one accession | nothing | `rows` (five reasons a table row was unusable) and `accessions` (four flags) | tiers, quantiles, entropy (raw, full-coverage and folded), wild-type count and fraction, the ten most frequent haplotypes |
+| `sieve` | one input record | nothing | `records`: `exact_duplicates` (null under `--no-dedup`, where copies are not counted apart), `failed_gates`, `no_kmers`, `not_promoted` | records in, unique and promoted, and whether a reference row was carried through; under `--month-partition`, how many records carry a month (`dated`) and how many months there are (`months`), both null otherwise |
 
 ## Migration from the 0.1.x summaries
 
-- **The `lexicmap` stage is `tiler`.** The subcommand was renamed to `disassembler tile`
-  because LexicMap is the program that made its input, not the stage itself. `tool.name` is
-  `tiler`, the entry in a `from-lexicmap` manifest is `{"stage": "tiler"}`, and the files
-  `from-lexicmap` writes are `tiler.*` (`tiler.summary.json`, `tiler.clean.accessions.fasta`)
-  where they were `lexicmap.*`. The walker's `tool.name` and `stage` are unchanged, although
-  its subcommand is now `disassembler walk`.
-- **`seq` becomes `seq_sha256`.** Scripts that compared sequences between runs compare hashes
-  instead; scripts that took `len(p["seq"])` use the existing `length` field. `--summary-seqs`
-  restores the old field. Known consumers live in the `disassembler-dump` analyses.
-- **`<query stem>_walker_summary.json` becomes `<query stem>.summary.json`.** The Galaxy
-  wrappers name this file, so tools-iuc #8800 moves in step.
-- **`<prefix>.flagged.tsv` is removed**, since `records[]` carries every flagged accession with
-  its reason.
-- The walker's old top-level `logan_walker`, `graphaligner`, `references`, `settings`, `total`,
-  `success`, `results` and `bubble_events` keys move into the blocks above. `results` becomes
-  `records`, `total` and `success` become `run.n_records` and `run.n_ok`, and `bubble_events`
-  becomes a per-record `bubbles` count, which it already duplicated.
+- **One file name.** `summary.json`, `bins_summary.json`, `<prefix>.summary.json` and
+  `<query stem>_walker_summary.json` all become `<stem>.summary.json`, named after `-o`.
+- **No per-accession content.** The walker's `results` array and the tiler's ledger are the
+  accession tables (`--accession-table`). The walker's `skipped.tsv` is the same table: an
+  accession that produced nothing is a row with its `outcome` and the reason in `detail`.
+- **No sequence.** `seq` is gone from the summary. Sequences are in the FASTA outputs, and the
+  walker's table identifies each by `seq_sha256` and `length`.
+- **Top-level keys moved into blocks.** The walker's `logan_walker`, `graphaligner`,
+  `references`, `settings`, `total`, `success` and `bubble_events` are now under `tool`,
+  `inputs`, `settings`, `run` (`n_records`, `n_ok`) and `cohort`.
+- **`n_ok` counts rows in the primary output.** For `walk` that is accessions in the
+  alignment (reconstructed, placed on the reference grid and clean), where 0.1.x counted
+  reconstructions. `cohort.reconstructed` is the old number.
+- **Bubbles are counted as allele sets**, not as the (fork, merge) pairs an allele set was
+  found between, and the gate is depth-relative, so counts fall on deep samples. Bubble counts
+  are not comparable with 0.1.x.
+- **`no_links` and `unplaced` are new outcomes.** `no_links`: the unitig object carried no
+  `L:` adjacency at all, so nothing could be walked across unitigs. `unplaced`: a primary was
+  reconstructed but could not be placed on the reference grid. Both are negatives, not errors,
+  and both are counted under `discards.accessions`.
+- **Two walker exit codes moved.** A command line the walker refuses exits 2, as it does in
+  the other three tools, where 0.1.x returned 1. A GraphAligner that is missing or will not
+  start exits 127, where 0.1.x returned 1.
+- **Removed commands write nothing.** `harvest`, `fetch`, `msa` and the three composites are
+  gone, and with them the per-target score files, the composite manifests and the `msa`
+  summary. `walk --fetch-only` writes the summary `fetch` used to.
+- **Per-object fetch metadata.** `source`, `bytes`, `sha256` and `etag` are columns of the
+  walker's accession table. `last_modified` and `fetched_at` are no longer reported; a run
+  with `--unitigs-cache` keeps them in each cached object's `.provenance` file.

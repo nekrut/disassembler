@@ -26,9 +26,9 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 /// `what` names the input in errors.
 pub fn read_input(path: &Path, what: &str) -> Result<Vec<u8>> {
     let bytes = std::fs::read(path)
-        .map_err(|e| Error::Usage(format!("cannot read {what} {}: {e}", path.display())))?;
+        .map_err(|e| Error::Input(format!("cannot read {what} {}: {e}", path.display())))?;
     if bytes.starts_with(&ZSTD_MAGIC) {
-        return Err(Error::Usage(format!(
+        return Err(Error::Input(format!(
             "{what} {} is zstd-compressed; only plain and gzip-compressed input is read. \
              Decompress it first (zstd -d)",
             path.display()
@@ -42,7 +42,7 @@ pub fn read_input(path: &Path, what: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(&bytes[..]), &mut out)
         .map_err(|e| {
-            Error::Usage(format!("{what} {}: corrupt gzip data: {e}", path.display()))
+            Error::Input(format!("{what} {}: corrupt gzip data: {e}", path.display()))
         })?;
     Ok(out)
 }
@@ -52,8 +52,9 @@ pub fn read_input(path: &Path, what: &str) -> Result<Vec<u8>> {
 /// Duplicates are dropped here with a warning, so this returns fewer accessions than the file
 /// lists. Callers that have to account for every entry use
 /// [`read_accession_list_counted`].
+#[cfg(test)]
 pub fn read_accession_list(path: &Path) -> Result<Vec<Accession>> {
-    read_accession_list_counted(path).map(|(list, _)| list)
+    read_accession_list_counted(path, None).map(|(list, _)| list)
 }
 
 /// The list, and how many entries the file held before duplicates were dropped.
@@ -61,11 +62,17 @@ pub fn read_accession_list(path: &Path) -> Result<Vec<Accession>> {
 /// The second value is the summary's `inputs.source.n_requested` (`docs/summaries.md`): a run
 /// that silently deduplicated part of its input has to say so, and the dedup below reports
 /// itself only as a warning on stderr.
-pub fn read_accession_list_counted(path: &Path) -> Result<(Vec<Accession>, usize)> {
+///
+/// `origin` is what the list was resolved from when `disassembler walk` wrote it; messages
+/// then name that, and an entry by its place in the list, not `path` and a line of it.
+pub fn read_accession_list_counted(
+    path: &Path,
+    origin: Option<&str>,
+) -> Result<(Vec<Accession>, usize)> {
     let bytes = read_input(path, "accession list")?;
-    let text = String::from_utf8(bytes).map_err(|e| {
-        Error::Usage(format!("cannot read accession list {}: {e}", path.display()))
-    })?;
+    let shown = origin.map_or_else(|| path.display().to_string(), str::to_string);
+    let text = String::from_utf8(bytes)
+        .map_err(|e| Error::Input(format!("cannot read accession list {shown}: {e}")))?;
 
     let mut out = Vec::new();
     let mut uppercased = 0usize;
@@ -75,7 +82,11 @@ pub fn read_accession_list_counted(path: &Path) -> Result<(Vec<Accession>, usize
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let acc = validate_accession(line, &format!("{}:{}", path.display(), lineno + 1))?;
+        let at = match origin {
+            Some(_) => format!("{shown}, accession {}", out.len() + 1),
+            None => format!("{shown}:{}", lineno + 1),
+        };
+        let acc = validate_accession(line, &at)?;
         // Counted rather than warned per line, because a 5,000-accession list written
         // in lowercase would otherwise print 5,000 warnings.
         if acc != line {
@@ -85,17 +96,15 @@ pub fn read_accession_list_counted(path: &Path) -> Result<(Vec<Accession>, usize
     }
     if uppercased > 0 {
         eprintln!(
-            "[warn] {uppercased} accession(s) in {} were not uppercase and have been read as \
-             SRA run accessions (srr123 as SRR123); Logan's bucket is case-sensitive, and the \
-             output files use the uppercase form",
-            path.display()
+            "[warn] {uppercased} accession(s) in {shown} were not uppercase and have been read \
+             as SRA run accessions (srr123 as SRR123); Logan's bucket is case-sensitive, and \
+             the output files use the uppercase form"
         );
     }
 
     if out.is_empty() {
-        return Err(Error::Usage(format!(
-            "no accessions in {} (blank lines and # comments are skipped)",
-            path.display()
+        return Err(Error::Input(format!(
+            "no accessions in {shown} (blank lines and # comments are skipped)"
         )));
     }
 
@@ -104,9 +113,9 @@ pub fn read_accession_list_counted(path: &Path) -> Result<(Vec<Accession>, usize
     out.retain(|a| seen.insert(a.clone()));
     if out.len() < listed {
         eprintln!(
-            "[warn] {} duplicate accession(s) in {} skipped; each accession is processed once",
-            listed - out.len(),
-            path.display()
+            "[warn] {} duplicate accession(s) in {shown} skipped; each accession is processed \
+             once",
+            listed - out.len()
         );
     }
     Ok((out, listed))
@@ -123,22 +132,22 @@ pub fn read_accession_list_counted(path: &Path) -> Result<(Vec<Accession>, usize
 /// unvalidated `-a ../../foo` escapes both directories.
 pub fn validate_accession(s: &str, source: &str) -> Result<String> {
     if s.is_empty() {
-        return Err(Error::Usage(format!("{source}: empty accession")));
+        return Err(Error::Input(format!("{source}: empty accession")));
     }
     // The value becomes `<out_dir>/<acc>.vcf`, so a 252-character line (accessions
-    // joined without a separator) pushes the filename past NAME_MAX. `--emit-vcf` then failed
-    // the whole run with "File name too long" and wrote no snvs.tsv, no alt FASTA and no
-    // summary, although the good accessions had reconstructed; the same list without
-    // `--emit-vcf` exited 0. Rejecting it here costs nothing: the longest real SRA run
+    // joined without a separator) pushes the filename past NAME_MAX. Writing VCFs then failed
+    // the whole run with "File name too long" and wrote no SNV table, no alt FASTA and no
+    // summary, although the good accessions had reconstructed; the same list without VCFs
+    // exited 0. Rejecting it here costs nothing: the longest real SRA run
     // accession is a dozen characters.
     if s.len() > 64 {
-        return Err(Error::Usage(format!(
+        return Err(Error::Input(format!(
             "{source}: accession of {} characters is not usable (at most 64)",
             s.len()
         )));
     }
     if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Err(Error::Usage(format!(
+        return Err(Error::Input(format!(
             "{source}: {s:?} is not a usable accession (unexpected characters)"
         )));
     }
@@ -204,7 +213,7 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
         } else if header.is_some() {
             seq.extend(line.iter().filter(|b| !b.is_ascii_whitespace()).map(|b| b.to_ascii_uppercase()));
         } else if !line.iter().all(|b| b.is_ascii_whitespace()) {
-            return Err(Error::Usage(format!(
+            return Err(Error::Input(format!(
                 "{}: sequence data before any '>' header; is this FASTA?",
                 path.display()
             )));
@@ -215,7 +224,7 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
     }
 
     if records.is_empty() {
-        return Err(Error::Usage(format!(
+        return Err(Error::Input(format!(
             "{}: no FASTA records found",
             path.display()
         )));
@@ -223,7 +232,7 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
     let n_records = records.len();
     let (record_id, seq) = records.swap_remove(0);
     if seq.is_empty() {
-        return Err(Error::Usage(format!(
+        return Err(Error::Input(format!(
             "{}: record {record_id:?} has no sequence",
             path.display()
         )));
@@ -251,7 +260,7 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
     let name = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .ok_or_else(|| Error::Usage(format!("{}: cannot derive a name", path.display())))?;
+        .ok_or_else(|| Error::Input(format!("{}: cannot derive a name", path.display())))?;
 
     Ok(Query {
         name,
@@ -279,7 +288,7 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
 /// happen to share a record id.
 pub fn read_query_set(paths: &[PathBuf]) -> Result<Vec<Query>> {
     if paths.is_empty() {
-        return Err(Error::Usage("no query FASTAs provided".into()));
+        return Err(Error::Input("no query FASTAs provided".into()));
     }
     let mut sources: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(paths.len());
     for path in paths {
@@ -298,7 +307,7 @@ pub fn read_query_set(paths: &[PathBuf]) -> Result<Vec<Query>> {
 /// with "no FASTA records found". It hands those bytes here instead.
 pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>> {
     if sources.is_empty() {
-        return Err(Error::Usage("no query FASTAs provided".into()));
+        return Err(Error::Input("no query FASTAs provided".into()));
     }
     let mut out: Vec<Query> = Vec::new();
     for (path, bytes) in sources {
@@ -322,7 +331,7 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
                         .map(|b| b.to_ascii_uppercase()),
                 );
             } else if !line.iter().all(|b| b.is_ascii_whitespace()) {
-                return Err(Error::Usage(format!(
+                return Err(Error::Input(format!(
                     "{}: sequence data before any '>' header; is this FASTA?",
                     path.display()
                 )));
@@ -332,7 +341,7 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
             records.push((h, seq));
         }
         if records.is_empty() {
-            return Err(Error::Usage(format!(
+            return Err(Error::Input(format!(
                 "{}: no FASTA records found",
                 path.display()
             )));
@@ -341,11 +350,11 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
-            .ok_or_else(|| Error::Usage(format!("{}: cannot derive a name", path.display())))?;
+            .ok_or_else(|| Error::Input(format!("{}: cannot derive a name", path.display())))?;
         let n_in_file = records.len();
         for (record_id, seq) in records {
             if seq.is_empty() {
-                return Err(Error::Usage(format!(
+                return Err(Error::Input(format!(
                     "{}: record {record_id:?} has no sequence",
                     path.display()
                 )));
@@ -384,7 +393,7 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
         }
     }
     if out.is_empty() {
-        return Err(Error::Usage("no FASTA records found across the provided -q files".into()));
+        return Err(Error::Input("no FASTA records found across the provided -q files".into()));
     }
     // GraphAligner reports alignments by record id, and the pool is keyed on it from there on.
     // Two references sharing an id therefore collide: the rows of both were read as one
@@ -392,7 +401,7 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
     let mut seen: std::collections::HashMap<&str, &Path> = std::collections::HashMap::new();
     for q in &out {
         if let Some(first) = seen.insert(q.record_id.as_str(), q.path.as_path()) {
-            return Err(Error::Usage(format!(
+            return Err(Error::Input(format!(
                 "reference record id {:?} appears more than once ({} and {}); every -q record \
                  needs a distinct id",
                 q.record_id,
@@ -439,6 +448,19 @@ mod tests {
     fn skips_duplicates() {
         let p = tmp("dup.txt", b"SRR8209082\nDRR000252\nSRR8209082\n");
         assert_eq!(read_accession_list(&p).unwrap(), vec!["SRR8209082", "DRR000252"]);
+        std::fs::remove_file(p).ok();
+    }
+
+    /// A list the wrapper resolved is named by what it came from, never by the descriptor
+    /// it arrived on.
+    #[test]
+    fn a_resolved_list_is_named_by_its_origin() {
+        let p = tmp("origin.txt", b"SRR8209082\nnot/ok\n");
+        let err = read_accession_list_counted(&p, Some("hits.tsv")).unwrap_err().to_string();
+        assert!(err.contains("hits.tsv, accession 2"), "{err}");
+        assert!(!err.contains("origin.txt"), "{err}");
+        let err = read_accession_list_counted(&p, None).unwrap_err().to_string();
+        assert!(err.contains("origin.txt:2"), "{err}");
         std::fs::remove_file(p).ok();
     }
 
@@ -740,8 +762,8 @@ mod validation_tests {
         }
     }
 
-    /// The accession becomes `<out_dir>/<acc>.vcf`, and past NAME_MAX that write fails with
-    /// "File name too long", which under `--emit-vcf` would take the whole run down after the
+    /// The accession becomes `<vcf-dir>/<acc>.vcf`, and past NAME_MAX that write fails with
+    /// "File name too long", which under `--vcf-dir` would take the whole run down after the
     /// other accessions had succeeded. 64 is far above any real accession and far below the
     /// limit.
     #[test]

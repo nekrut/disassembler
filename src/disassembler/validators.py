@@ -58,28 +58,6 @@ def non_negative_int(s: str) -> int:
     return v
 
 
-def positive_float(s: str) -> float:
-    """A float > 0.0. For thresholds that must be strictly positive (e.g. min-abund)."""
-    try:
-        v = float(s)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"{s!r} is not a number")
-    if v <= 0.0:
-        raise argparse.ArgumentTypeError(f"{v} must be > 0.0")
-    return v
-
-
-def fasta_has_record(path: str) -> int:
-    """Count `>` lines in a FASTA file, plain or gzipped. Zero means the file exists but is
-    header-empty."""
-    n = 0
-    with open_text(path) as f:
-        for line in f:
-            if line.startswith(">"):
-                n += 1
-    return n
-
-
 def fasta_record_lengths(path) -> list[tuple[str, int]]:
     """`(id, residues)` for every record in a FASTA, plain or gzipped, in file order. The id is
     the first word of the header; whitespace inside sequence lines is not counted."""
@@ -93,36 +71,6 @@ def fasta_record_lengths(path) -> list[tuple[str, int]]:
                 rid, n = records[-1]
                 records[-1] = (rid, n + len("".join(line.split())))
     return records
-
-
-def validate_unitigs_cache(path: str | None, *, offline: bool) -> str | None:
-    """Return an error string if `--unitigs-cache DIR` is misconfigured, else None.
-
-    Semantics:
-      - None (unset): fine unless offline (walker fetches straight from S3).
-      - Exists and is a directory: fine.
-      - Exists but is not a directory: hard fail (the walker treats this as a dir).
-      - Does not exist and offline: hard fail (nothing to read from).
-      - Does not exist and not offline: fine; walker will create it on write.
-    """
-    if path is None:
-        if offline:
-            return "--offline requires --unitigs-cache <DIR> (nothing to read from)."
-        return None
-    from pathlib import Path
-    p = Path(path)
-    if p.exists() and not p.is_dir():
-        return (
-            f"--unitigs-cache {path!r} exists but is not a directory. The walker "
-            f"writes per-accession files inside this path; point it at a directory."
-        )
-    if not p.exists() and offline:
-        return (
-            f"--unitigs-cache {path!r} does not exist, and --offline forbids fetching "
-            f"from S3. Warm the cache with `disassembler fetch --unitigs-cache {path}` "
-            f"first, or drop --offline."
-        )
-    return None
 
 
 def validate_api_key_file(path: str | None) -> str | None:
@@ -155,29 +103,3 @@ def validate_api_key_file(path: str | None) -> str | None:
             f"key must be a non-empty token."
         )
     return None
-
-
-# The longest file stem to build from an untrusted record id. Most filesystems cap a single
-# component at 255 bytes, and this module adds suffixes of up to about 30.
-FILE_STEM_LIMIT = 200
-
-
-def file_safe_name(name, limit: int = FILE_STEM_LIMIT) -> str:
-    """A record or target name reduced to one safe path component. `""` when nothing is left.
-
-    `tile` interpolated the reference FASTA's record id straight into an output
-    path (`msa/{ref_name}`, or `<out-dir>/{ref_name}`), unsanitised. Real ids break on that:
-    `hCoV-19/Wuhan/WIV04/2019|EPI_ISL_402124|...` and `A/California/07/2009(H1N1)` exit with
-    ENOENT before a single row is read, and an id over about 220 bytes fails with ENAMETOOLONG.
-    A crafted id is worse: `../../../d/x` or an absolute id writes all twelve outputs into a
-    directory elsewhere, and because the cohort files are opened before the table is checked,
-    even a failing run truncates whatever was there.
-
-    Changed as little as `harvest.safe_target_name` already changes a kmindex target name, so
-    ids that work today (`lcl|NC_045512.2_cds_...`) keep the names they have. A `resolve()`
-    containment check is unnecessary once the separators are gone, and it breaks a symlinked
-    output directory.
-    """
-    name = str(name).replace("/", "_").replace("\\", "_").replace("\0", "_").strip(". ")
-    name = name.encode()[:limit].decode(errors="ignore").rstrip(". ")
-    return "" if name in (".", "..") else name

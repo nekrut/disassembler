@@ -19,6 +19,7 @@ pub mod anchor;
 pub mod extract;
 pub mod parse;
 pub mod phase;
+pub mod place;
 pub mod stitch;
 pub mod stream;
 pub mod variants;

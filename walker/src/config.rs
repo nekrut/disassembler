@@ -167,24 +167,24 @@ pub struct Config {
     pub allow_frameshift_alts: bool,
     /// Emit a second record for each genuinely biallelic site on the walked path.
     ///
-    /// **On by default**, and safe to be: the records go to `alt_haplotypes.fasta`, not to
-    /// the FASTA the rest of the pipeline reads, so nothing downstream changes unless they
-    /// are deliberately picked up. `disassembler msa` feeds its input straight into
-    /// MAFFT, FastTree and HyPhy, where every sequence becomes an independent taxon, and two
-    /// records from one sample are not two independent observations. Keeping them in a
-    /// separate file means the variance is recovered and auditable while using it in an
-    /// analysis stays a deliberate act. See `stages::variants`.
-    pub emit_alts: bool,
-    /// Also write a per-accession VCF of intra-host SNPs (the on-path biallelic sites), each
-    /// carrying its k-mer-coverage frequency, in query coordinates. Off by default; the
-    /// primary FASTA is unaffected. See `io::output::write_vcfs`.
-    pub emit_vcf: bool,
-    /// Also write one long ("tidy") table of every intra-host SNP across the whole run, one row
-    /// per (accession, site, allele), to `<out-dir>/snvs.tsv`. This is the cohort output that
-    /// scales: a merged multi-sample VCF needs one column per accession, so a gene matched by
-    /// millions of runs would be a million-column near-empty matrix; the long form is
-    /// sparse-native and concatenates across cluster shards. See `io::output::write_snv_table`.
-    pub emit_snv_table: bool,
+    /// Keep each accession's alternative alleles as sequences, for `--alts`. They are
+    /// always looked for and counted; this only decides whether a worker hands the bytes on.
+    pub keep_alts: bool,
+    /// The same for bubbles, for `--bubbles`: the run's largest output.
+    pub keep_bubbles: bool,
+    /// NCBI genetic code of the grid reference, for the stop rule and the amino-acid mode.
+    pub genetic_code: u32,
+    /// Treat the grid reference as non-coding: no frame rule, no stop rule.
+    pub non_coding: bool,
+    /// Premature stops a row may carry and still be clean.
+    pub max_internal_stops: usize,
+    /// Let a frameshifted primary into the alignment instead of flagging it. Not
+    /// `allow_frameshift_alts`, which is about alternative alleles.
+    pub allow_frameshifts: bool,
+    /// Decide gaps by aligning translations (`--align-aa`).
+    pub align_aa: bool,
+    /// The reference whose coordinates the alignment uses; the first one when `None`.
+    pub grid_ref: Option<String>,
     /// Move the route off a branch the aligner walked that is itself a minority of its fork,
     /// when another branch holds an outright majority. **Off by default.**
     ///
@@ -196,12 +196,6 @@ pub struct Config {
     /// The reporting is unconditional either way: forks where `_primary` carries the rarer
     /// allele are counted in `minority_left` whether or not they are acted on.
     pub rescue_minority: bool,
-    /// Write the literal haplotype sequence into the summary, as 0.1.x did.
-    ///
-    /// Off by default. The summary carries `seq_sha256` and `length` instead, which answer
-    /// what the field was used for without duplicating `reconstructed.fasta`: on real runs
-    /// the sequence was 50% to 71% of the file. See `docs/summaries.md`.
-    pub summary_seqs: bool,
     /// Cap on alternative haplotypes per accession, `--max-alts`.
     ///
     /// The 5'-to-3' scan runs to the end regardless, counting what did not fit as
@@ -415,7 +409,7 @@ pub struct Config {
     ///
     /// Requires `unitigs_cache`. `pipeline::run_fetch_only` handles this shortcut; the compute
     /// pool is not spawned, and the run's success criterion is "every requested accession is
-    /// now in the cache". This is what `disassembler fetch` wraps.
+    /// now in the cache".
     pub fetch_only: bool,
 }
 
@@ -715,11 +709,15 @@ impl Default for Config {
             allow_indel_alts: true,
             max_alt_indel: 30,
             allow_frameshift_alts: false,
-            emit_alts: true,
-            emit_vcf: false,
-            emit_snv_table: false,
+            keep_alts: false,
+            keep_bubbles: false,
+            genetic_code: 11,
+            non_coding: false,
+            max_internal_stops: 0,
+            allow_frameshifts: false,
+            align_aa: false,
+            grid_ref: None,
             rescue_minority: false,
-            summary_seqs: false,
             max_alts: 32,
             alt_max_detour: 100,
             min_shared_kmers: 3,

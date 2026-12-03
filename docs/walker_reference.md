@@ -244,14 +244,16 @@ all puts the exit code above zero:
 | exit | when |
 |---|---|
 | `0` | no accession errored, and either something was reconstructed or `--allow-empty` is set |
-| `1` | nothing was reconstructed: either nothing was found and `--allow-empty` is not set, or some found nothing and the rest errored |
+| `1` | nothing was reconstructed: either nothing was found and `--allow-empty` is not set, or some found nothing and the rest errored. Also an input that could not be read, or an I/O error |
+| `2` | the command line could not be understood |
 | `3` | every accession errored. The run did not work, so `--allow-empty` does not apply |
 | `4` | something was reconstructed and at least one accession errored |
+| `127` | GraphAligner is missing or will not start |
 
-`2` is deliberately absent. The `disassembler` CLI in front of the walker is a Python
-argparse program, and argparse exits 2 when it rejects a command line, so a 2 always means
-"those arguments were not understood" and never names an outcome of the walk. No walker exit
-code is assigned to it.
+`2` means the same thing in all four `disassembler` tools: those arguments were not
+understood, or they ask for something the inputs cannot give (a `--grid-ref` that is not one
+of the references, say). It never names an outcome of the walk. The message is printed under
+the usage line. Through 0.1.x the walker returned 1 here.
 
 4 is separate from 1 and 3 on purpose: the run produced real output, so a wrapper that wants
 to keep `reconstructed.fasta` and carry on can tell this case from a run that produced nothing.
@@ -259,7 +261,7 @@ The accessions that failed are listed in `<query stem>.skipped.tsv` with their `
 and detail. Through 0.1.x a single success was enough for the whole run to exit 0, so a wrapper
 written against that behaviour needs to handle 4.
 
-Usage and I/O errors also exit 1, and `--allow-empty` does not cover them.
+`--allow-empty` covers none of 1 (when it is an unreadable input or an I/O error), 2 or 127.
 
 With `--fetch-only`, success means every accession is now in the cache. `--allow-empty` accepts
 accessions with no Logan data or over the size cap; any other failure exits 1, or 3 when every

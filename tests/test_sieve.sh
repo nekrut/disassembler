@@ -18,7 +18,7 @@
 #   and collapses them to ONE representative. That single-SNV signal is BELOW the
 #   MinHash resolution by design. This is exactly why the sieve is meant for LARGE
 #   cross-accession cohorts of near-duplicate LINEAGES, and NOT for preserving
-#   intra-host SNVs (disassembler's --emit-vcf / --emit-snv-table do that instead).
+#   intra-host SNVs (`disassembler walk --vcf-dir` and `--snv-table` do that instead).
 #   So we assert "small" (<= 3), not a brittle exact number, while still requiring
 #   >= 1 (it must promote a representative) and determinism (same count both runs).
 #

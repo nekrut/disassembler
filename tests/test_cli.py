@@ -63,7 +63,7 @@ class TestRenamedSubcommands(unittest.TestCase):
         rc_new, out_new, err_new = self._main(["tile", "-h"])
         self.assertEqual((rc_old, rc_new), (0, 0))
         self.assertEqual(out_old, out_new)
-        self.assertIn("usage: disassembler tile", out_new)
+        self.assertIn("USAGE:\n    disassembler tile ", out_new)
         self.assertIn("`lexicmap` is now `tile`", err_old)
         self.assertEqual(err_new, "")
 
@@ -85,7 +85,8 @@ class TestRenamedSubcommands(unittest.TestCase):
     def test_help_lists_only_the_current_names(self):
         rc, out, _ = self._main(["-h"])
         self.assertEqual(rc, 0)
-        listed = out.split("positional arguments:")[-1]
+        self.assertIn("COMMANDS:", out)
+        listed = out.split("COMMANDS:")[-1]
         for name in ("walk ", "tile "):
             self.assertIn(f"    {name}", listed)
         for name in ("walker ", "lexicmap "):

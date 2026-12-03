@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "tool": {
     "name": "logan-walker",
     "version": "0.1.1",
@@ -10,7 +10,9 @@
     "references": [
       {"id": "hiv1_pol", "length": 2739, "sha256": "9f67a60456c9ba3de95d04886a28d98ac89d674546aa44a5444700373b95f099"}
     ],
-    "source": {"kind": "s3", "id": "https://logan-pub.s3.amazonaws.com/u/", "n_requested": 1}
+    "grid": "hiv1_pol",
+    "source": {"kind": "s3", "id": "https://logan-pub.s3.amazonaws.com/u/", "n_requested": 1},
+    "objects": {"n": 1, "bytes": 1861058, "sha256": "e16b2699fcf47fe3e89775cef6c34bc54e506f59e55db79cc236ef2b86daeaeb"}
   },
   "settings": {
     "k": 21,
@@ -35,28 +37,42 @@
     "allow_frameshift_alts": false,
     "graphaligner_threads": 1,
     "rescue_minority": false,
-    "summary_seqs": false,
-    "emit_alts": true,
-    "emit_vcf": true,
-    "emit_snv_table": true,
-    "revalidate": false
+    "revalidate": false,
+    "genetic_code": 11,
+    "non_coding": false,
+    "reference_is_cds": true,
+    "reference_terminal_stop": true,
+    "max_internal_stops": 0,
+    "allow_frameshifts": false,
+    "frameshift_min_span": 30,
+    "indel_edge_window": 10,
+    "align": "nt",
+    "align_scores": {"match": 1, "mismatch": -2, "gap_open": 12, "gap_extend": 1}
   },
   "run": {
     "status": "ok",
     "exit_code": 0,
-    "started": "2026-11-18T18:00:56Z",
-    "wall_seconds": 1.267,
-    "stage_seconds": {"stream": 0.605, "parse": 0.045, "anchor": 0.000, "extract": 0.032, "align": 0.557, "stitch": 0.001, "phase": 0.001},
+    "started": "2026-12-03T18:31:22Z",
+    "wall_seconds": 1.195,
+    "stage_seconds": {"stream": 0.538, "parse": 0.045, "anchor": 0.000, "extract": 0.033, "align": 0.558, "stitch": 0.001, "phase": 0.001, "place": 0.005},
+    "outputs": ["alignment", "per_accession", "accession_table", "flagged", "reconstructed", "alts", "bubbles", "snv_table", "vcfs"],
     "n_records": 1,
     "n_ok": 1
   },
   "discards": {
-    "accessions": {"never_reached": 0, "no_anchors": 0, "no_path": 0, "no_links": 0, "no_logan_data": 0, "too_large": 0, "subgraph_too_large": 0, "error": 0},
-    "alleles": {"beyond_max_alts": 0, "no_rejoin": 0, "not_substitution": 0, "over_indel_cap": 0, "frameshifting": 0, "window_not_shiftable": 0, "identical": 0},
+    "accessions": {"never_reached": 0, "no_anchors": 0, "no_path": 0, "no_links": 0, "no_logan_data": 0, "too_large": 0, "subgraph_too_large": 0, "unplaced": 0, "flagged_frameshift": 0, "flagged_premature_stops": 0, "error": 0},
+    "alleles": {"beyond_max_alts": 0, "no_rejoin": 0, "not_substitution": 0, "over_indel_cap": 0, "frameshifting": 0, "window_not_shiftable": 0, "identical": 0, "snv_off_grid": 0},
     "minority_sites": {"alt_below_floor": 0, "not_outright_majority": 0, "exempt_minority": 11, "saturated": 0, "no_rejoin": 0, "length_refused": 0, "window_not_shiftable": 0, "coverage_gate": 0, "identical": 0}
   },
   "cohort": {
     "reconstructed": 1,
+    "clean": 1,
+    "clean_unique_haplotypes": 1,
+    "clean_with_indels": 0,
+    "wildtype_count": 0,
+    "wildtype_fraction": 0.000000,
+    "shannon_entropy_bits": 0.0000,
+    "aligned_aa": 0,
     "provisional": 1,
     "bias_uncorrected": 0,
     "mixed": 0,
@@ -69,35 +85,8 @@
     "singleton_primaries": 1,
     "alts_recovered": 1,
     "bubbles": 0,
+    "snv_sites": 1,
     "cov": {"p10": 0.9996, "p25": 0.9996, "p50": 0.9996, "p75": 0.9996, "p90": 0.9996, "mean": 0.9996},
     "pident": {"p10": 97.5173, "p25": 97.5173, "p50": 97.5173, "p75": 97.5173, "p90": 97.5173, "mean": 97.5173}
-  },
-  "records": [
-    {
-      "acc": "SRR8209082",
-      "status": "success",
-      "payload": {"source": "s3", "bytes": 1861058, "sha256": "8c52ec34f0a599f99871dc719b640fde794e0cd0dbbe0cdc6d469ecad1b8c41d", "etag": "d2dd288b238c3c88b46acdcd78860dce", "last_modified": "2024-03-31T17:38:36Z", "fetched_at": "2026-11-18T18:00:56Z"},
-      "n_unitigs": 81534,
-      "n_anchors": 12876,
-      "subgraph_nodes": 34582,
-      "subgraph_fraction": 0.424142,
-      "provisional": true,
-      "bias_uncorrected": false,
-      "ka_max": 25000.0,
-      "depth_saturated": true,
-      "snv_sites": 1,
-      "reconstructed": [
-        {"haplotype_id": "SRR8209082_primary", "seq_sha256": "08304bd63171ac86253ade334c7a3144c6903d98a7f34bc62c40f858195ec1df", "length": 2738, "cov": 0.9996, "ref_cov": 0.9996, "ref_span": [0, 2738], "pident": 97.5173, "pident_inherited": false, "nodes": 2479, "mean_ka": 16859.3, "vaf": 1.00}
-      ],
-      "alts": 1,
-      "bubbles": 0,
-      "majority_corrections": 0,
-      "minority_rescues": 0,
-      "hit_pass_cap": false,
-      "minority_left": {"alt_below_floor": 0, "not_outright_majority": 0, "exempt_minority": 11, "saturated": 0, "no_rejoin": 0, "length_refused": 0, "window_not_shiftable": 0, "coverage_gate": 0, "identical": 0},
-      "variants": {"depth": 16000.0, "floor": 5.0, "forks": 134, "biallelic": 1, "two_allele_sites": 1, "min_site_vaf": 0.6897, "recovered": 1, "beyond_cap": 0, "indels": 0, "no_rejoin": 0, "not_substitution": 0, "over_indel_cap": 0, "frameshifting": 0, "window_not_shiftable": 0, "identical": 0},
-      "prune": {"outcome": "applied", "depth": 15000.0, "floor": 150.0, "unitigs": 34582, "unitigs_kept": 6946, "unpruned_span": [0, 2738], "pruned_span": [0, 2738]},
-      "timing": {"stream": 0.605, "parse": 0.045, "anchor": 0.000, "extract": 0.032, "align": 0.557, "stitch": 0.001, "phase": 0.001, "total": 0.641}
-    }
-  ]
+  }
 }

@@ -1,241 +1,265 @@
-#!/usr/bin/env python3
-"""test_stratify.py -- unit tests for the cohort stratifier.
+"""stratify: a cohort from any discovery output, by bins or passed through."""
 
---score-bin: arbitrary half-open [LO, HI) ranges (a bin ending at 1.0 includes it), no
-backfill, nonzero scores only. Score files are found by content and name their own target.
-"""
+import contextlib
+import io
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-try:
-    from disassembler.cmd import stratify as hk
-except ImportError as e:  # pragma: no cover - environment-dependent
-    print(f"SKIP: disassembler.cmd.stratify not importable ({e})")
-    sys.exit(0)
+from disassembler import cli
+from disassembler.cmd import stratify
+from disassembler.cmd import tiler
+
+LEX_HEADER = "query\tqlen\thits\tsgenome\tsseqid\tqcovGnm\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
+REF = "ATGGCTGAATAA"
 
 
-class TestStratifiedSample(unittest.TestCase):
-    """A zero quota is legitimate: int(total_target * 0.20) is 0 for --diversity under 5."""
-
-    def test_a_zero_quota_returns_nothing_instead_of_dividing_by_zero(self):
-        items = [("a", 0.99), ("b", 0.98)]
-        self.assertEqual(hk.stratified_sample(items, 0), [])
-        self.assertEqual(hk.stratified_sample(items, -1), [])
-
-    def test_normal_quotas_are_unchanged(self):
-        items = [(c, 1.0) for c in "abcdefgh"]
-        self.assertEqual(len(hk.stratified_sample(items, 4)), 4)
-        self.assertEqual(hk.stratified_sample(items, 99), items)
+def lex_row(genome, cov, query="gene"):
+    return f"{query}\t12\t1\t{genome}\tc1\t{cov}\t100.0\t100.0\t1\t12\t{REF}\t{REF}\n"
 
 
-class TestBinStratification(unittest.TestCase):
-    """--score-bin gives the caller arbitrary [LO, HI) ranges with per-range counts, no
-    backfill, and only nonzero-score accessions.
-    """
-
+class Base(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.out = Path(self._tmp.name)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.out = self.tmp / "out" / "cohort.txt"
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    def write(self, name, text):
+        p = self.tmp / name
+        p.write_text(text)
+        return str(p)
 
-    def _write_scores(self, scores):
-        (self.out / "t.scores.json").write_text(json.dumps({"target": "t", "scores": scores}))
-
-    def _stratify(self, bins):
-        hk.stratify_bins(self.out, bins, hk.find_score_files([self.out]))
-
-    def _txt(self):
-        return [x for x in (self.out / "t.bins.txt").read_text().splitlines() if x]
-
-    def _summary(self):
-        return json.loads((self.out / "t.bins.json").read_text())
-
-    def test_parse_bin_spec_roundtrips_and_rejects_bad_input(self):
-        self.assertEqual(hk.parse_bin_spec("0.0:0.05:10"), (0.0, 0.05, 10))
-        for bad in ("0.0:0.05", "a:b:c", "0.05:0.0:10", "0.0:0.05:-1"):
-            with self.assertRaises(ValueError, msg=f"'{bad}' should be rejected"):
-                hk.parse_bin_spec(bad)
-
-    def test_assert_bins_disjoint_flags_overlap(self):
-        hk.assert_bins_disjoint([(0.0, 0.05, 1), (0.05, 0.10, 1)])  # boundary touch is OK
-        with self.assertRaises(ValueError):
-            hk.assert_bins_disjoint([(0.0, 0.10, 1), (0.05, 0.15, 1)])
-
-    def test_each_bin_gets_up_to_its_requested_count(self):
-        # 100 accessions in [0.0, 0.05), 100 in [0.05, 0.10), 100 in [0.10, 0.15).
-        scores = {}
-        for base, tag in ((0.0, "a"), (0.05, "b"), (0.10, "c")):
-            for i in range(100):
-                scores[f"{tag}{i:03d}"] = base + 1e-9 + i * (0.04999 / 100)
-        self._write_scores(scores)
-        bins = [(0.0, 0.05, 10), (0.05, 0.10, 10), (0.10, 0.15, 10)]
-        self._stratify(bins)
-        got = self._txt()
-        self.assertEqual(len(got), 30, f"expected 30 picks, got {len(got)}")
-        buckets = {"a": 0, "b": 0, "c": 0}
-        for acc in got:
-            buckets[acc[0]] += 1
-        self.assertEqual(buckets, {"a": 10, "b": 10, "c": 10})
-
-    def test_zero_score_accessions_are_excluded(self):
-        # Ten zeros and ten non-zeros in the same bin range: only the non-zeros are candidates.
-        scores = {f"z{i:02d}": 0.0 for i in range(10)}
-        scores.update({f"n{i:02d}": 0.02 + i * 1e-4 for i in range(10)})
-        self._write_scores(scores)
-        self._stratify([(0.0, 0.05, 15)])
-        got = self._txt()
-        self.assertEqual(len(got), 10, "should get all 10 nonzeros, no zeros")
-        self.assertTrue(all(a.startswith("n") for a in got))
-        s = self._summary()
-        self.assertEqual(s["n_available_nonzero"], 10)
-        self.assertEqual(s["n_total_input"], 20)
-
-    def test_no_backfill_short_bin_contributes_what_it_has(self):
-        # First bin: 3 candidates for a request of 10. Others plentiful.
-        scores = {f"a{i}": 0.01 + i * 1e-3 for i in range(3)}
-        scores.update({f"b{i:02d}": 0.06 + i * 1e-4 for i in range(50)})
-        self._write_scores(scores)
-        self._stratify([(0.0, 0.05, 10), (0.05, 0.10, 10)])
-        s = self._summary()
-        self.assertEqual(s["bins"][0]["selected"], 3, "short bin gives what it has")
-        self.assertEqual(s["bins"][0]["available"], 3)
-        self.assertEqual(s["bins"][1]["selected"], 10, "the other bin is NOT topped up above 10")
-        self.assertEqual(s["total_selected"], 13)
-
-    def test_output_txt_is_sorted_by_descending_score(self):
-        scores = {f"x{i:03d}": 0.01 + i * 1e-3 for i in range(100)}
-        self._write_scores(scores)
-        self._stratify([(0.0, 0.15, 5)])
-        txt = self._txt()
-        s = self._summary()
-        score_map = {}
-        for b in s["bins"]:
-            for row in b["accessions"]:
-                score_map[row["acc"]] = row["score"]
-        ordered = [score_map[a] for a in txt]
-        self.assertEqual(ordered, sorted(ordered, reverse=True))
-
-    def test_half_open_boundary_hi_is_exclusive(self):
-        scores = {"lo": 0.05, "mid": 0.075, "at_hi": 0.10, "above": 0.12}
-        self._write_scores(scores)
-        # Bin [0.05, 0.10) must include lo and mid, exclude at_hi and above.
-        self._stratify([(0.05, 0.10, 5)])
-        self.assertEqual(sorted(self._txt()), ["lo", "mid"])
-
-    def test_a_bin_ending_at_one_includes_a_perfect_score(self):
-        # `0.9:1.0` used to miss every score of exactly 1.0, the strongest hits.
-        self._write_scores({"perfect": 1.0, "high": 0.95, "edge": 0.9, "low": 0.5})
-        self._stratify([(0.9, 1.0, 10)])
-        self.assertEqual(sorted(self._txt()), ["edge", "high", "perfect"])
-        self.assertTrue(hk.in_bin(1.0, 0.9, 1.01), "an upper bound above 1 still works")
-        self.assertFalse(hk.in_bin(0.5, 0.0, 0.5), "below 1.0 bins stay half-open")
-
-    def test_a_bin_ending_at_one_overlaps_one_starting_there(self):
-        with self.assertRaises(ValueError):
-            hk.assert_bins_disjoint([(0.9, 1.0, 1), (1.0, 1.01, 1)])
-        hk.assert_bins_disjoint([(0.5, 0.9, 1), (0.9, 1.0, 1)])
-
-    def test_multi_target_writes_per_target_files(self):
-        (self.out / "geneA.scores.json").write_text(json.dumps(
-            {"target": "geneA", "scores": {f"a{i}": 0.02 + i * 1e-4 for i in range(20)}}))
-        (self.out / "geneB.scores.json").write_text(json.dumps(
-            {"target": "geneB", "scores": {f"b{i}": 0.07 + i * 1e-4 for i in range(20)}}))
-        self._stratify([(0.0, 0.05, 5), (0.05, 0.10, 5)])
-        for target in ("geneA", "geneB"):
-            self.assertTrue((self.out / f"{target}.bins.txt").is_file())
-            self.assertTrue((self.out / f"{target}.bins.json").is_file())
-        combined = json.loads((self.out / "stratify.summary.json").read_text())
-        self.assertEqual({r["target"] for r in combined["records"]}, {"geneA", "geneB"})
-        # The bin edges that produced the selection are now on disk with it.
-        self.assertEqual(combined["settings"]["bins"],
-                         [{"lo": 0.0, "hi": 0.05, "n": 5}, {"lo": 0.05, "hi": 0.1, "n": 5}])
-
-
-
-class TestScoreFiles(unittest.TestCase):
-    """Score files are recognised by content, and the target comes from inside them."""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.dir = Path(self._tmp.name)
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def write(self, name, obj, gz=False):
-        import gzip
-        data = json.dumps(obj).encode()
-        (self.dir / name).write_bytes(gzip.compress(data) if gz else data)
-        return self.dir / name
+    def kmindex(self, scores, record="gene", name="k.json"):
+        return self.write(name, json.dumps({"idx": {record: scores}}))
 
     def run_cli(self, *argv):
-        import contextlib
-        import io
-        from disassembler.cli import build_parser
-        ns = build_parser().parse_args(["stratify", *argv])
-        err = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-            rc = ns.func(ns)
-        return rc, err.getvalue()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(["stratify", "-o", str(self.out), *argv])
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue(), err.getvalue()
 
-    def test_any_name_and_gzip_and_other_files_passed_over(self):
-        self.write("dataset_17.dat", {"target": "ns5", "scores": {"SRR1": 0.9}}, gz=True)
-        self.write("summary.json", {"ns5": {"n": 1, "max_score": 0.9}})
-        self.write("ns5.bins.json", {"target": "ns5", "bins": []})
-        (self.dir / "ns5.accessions.txt").write_text("SRR1\n")
-        found = hk.find_score_files([self.dir])
-        self.assertEqual([(f.target, f.scores) for f in found], [("ns5", {"SRR1": 0.9})])
+    def picked(self):
+        return self.out.read_text().split()
 
-    def test_finding_nothing_is_an_error(self):
-        (self.dir / "notes.txt").write_text("nothing here\n")
-        rc, err = self.run_cli("-o", str(self.dir), "--score-bin", "0:1:5")
-        self.assertEqual(rc, 1)
-        self.assertIn("no harvest score files", err)
-        self.assertIn("1 other file(s) there are not score files", err)
+    def summary(self):
+        return json.loads(self.out.with_suffix(".summary.json").read_text())
 
-    def test_a_pre_0_1_1_file_needs_its_target_named(self):
-        old = self.write("ns5.scores.json", {"SRR1": 0.9, "SRR2": 0.4})
-        rc, err = self.run_cli("-o", str(self.dir), "--score-bin", "0:1:5")
-        self.assertEqual(rc, 1)
-        self.assertIn("no target inside", err)
-        out = self.dir / "out"
-        rc, err = self.run_cli("-o", str(out), "--scores", f"ns5={old}", "--score-bin", "0:1:5")
+
+class TestPrimitives(unittest.TestCase):
+    def test_the_pick_is_evenly_spaced_and_repeatable(self):
+        items = list(range(10))
+        self.assertEqual(stratify.stratified_sample(items, 5), [0, 2, 4, 6, 8])
+        self.assertEqual(stratify.stratified_sample(items, 3), [0, 3, 6])
+        self.assertEqual(stratify.stratified_sample(items, 20), items)
+        self.assertEqual(stratify.stratified_sample(items, 0), [])
+
+    def test_bin_specs(self):
+        self.assertEqual(stratify.parse_bin_spec("0.5:1.0:10"), (0.5, 1.0, 10))
+        self.assertEqual(stratify.parse_bin_spec("80:100:0"), (80.0, 100.0, 0))
+        for bad in ("0.5:1.0", "a:b:c", "1.0:0.5:3", "0.5:0.5:3", "0:1:-1"):
+            with self.assertRaises(ValueError, msg=bad):
+                stratify.parse_bin_spec(bad)
+
+    def test_a_bin_is_half_open_except_at_the_highest_score_present(self):
+        self.assertTrue(stratify.in_bin(0.5, 0.5, 0.8, 1.0))
+        self.assertFalse(stratify.in_bin(0.8, 0.5, 0.8, 1.0))
+        self.assertTrue(stratify.in_bin(1.0, 0.8, 1.0, 1.0))
+        self.assertTrue(stratify.in_bin(100.0, 80, 100, 100.0))
+        self.assertFalse(stratify.in_bin(100.0, 80, 100, 250.0))
+
+    def test_overlap_is_refused_including_at_a_closed_top_edge(self):
+        stratify.assert_bins_disjoint([(0, 0.5, 1), (0.5, 1.0, 1)])
+        with self.assertRaises(ValueError):
+            stratify.assert_bins_disjoint([(0, 0.6, 1), (0.5, 1.0, 1)])
+        stratify.assert_bins_disjoint([(0.5, 1.0, 1), (1.0, 2.0, 1)], top=2.0)
+        with self.assertRaises(ValueError):
+            stratify.assert_bins_disjoint([(0.5, 1.0, 1), (1.0, 2.0, 1)], top=1.0)
+
+
+class TestKmindex(Base):
+    def test_no_bins_passes_everything_through_in_score_order(self):
+        rc, out, err = self.run_cli("-i", self.kmindex({"SRR3": 0.2, "SRR1": 0.9, "SRR2": 0.9}))
         self.assertEqual(rc, 0, err)
-        self.assertEqual((out / "ns5.bins.txt").read_text().split(), ["SRR1", "SRR2"])
-        rc, err = self.run_cli("-o", str(self.dir), "--target", "gyrA", "--score-bin", "0:1:5")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue((self.dir / "gyrA.bins.txt").is_file(), "the one unnamed file is gyrA")
+        self.assertEqual(self.picked(), ["SRR1", "SRR2", "SRR3"])
+        self.assertIn("kmindex JSON", out)
+        self.assertIn("3 accessions", out)
 
-    def test_target_filters_and_must_exist(self):
-        self.write("a.json", {"target": "geneA", "scores": {"SRR1": 0.9}})
-        self.write("b.json", {"target": "geneB", "scores": {"SRR2": 0.9}})
-        rc, err = self.run_cli("-o", str(self.dir), "--target", "geneB", "--score-bin", "0:1:5")
+    def test_bins_sample_per_bin_and_the_top_score_is_in_the_top_bin(self):
+        scores = {f"SRR{i:02d}": i / 10 for i in range(1, 11)}      # 0.1 .. 1.0
+        rc, _o, err = self.run_cli("-i", self.kmindex(scores),
+                                   "--bin", "0.5:1.0:3", "--bin", "0.1:0.5:2")
         self.assertEqual(rc, 0, err)
-        summary = json.loads((self.dir / "stratify.summary.json").read_text())
-        self.assertEqual([r["target"] for r in summary["records"]], ["geneB"])
-        rc, err = self.run_cli("-o", str(self.dir), "--target", "geneC", "--score-bin", "0:1:5")
+        # [0.5, 1.0] holds 0.5..1.0 (six), evenly spaced three; [0.1, 0.5) holds four, two.
+        self.assertEqual(self.picked(), ["SRR10", "SRR08", "SRR06", "SRR04", "SRR02"])
+
+    def test_score_bin_is_still_accepted(self):
+        rc, _o, err = self.run_cli("-i", self.kmindex({"SRR1": 0.9}), "--score-bin", "0:1:5")
+        self.assertEqual((rc, self.picked()), (0, ["SRR1"]), err)
+
+    def test_shard_files_and_a_directory_merge_to_the_best_score(self):
+        d = self.tmp / "shards"
+        d.mkdir()
+        (d / "a").write_text(json.dumps({"i1": {"gene": {"SRR1": 0.2, "SRR2": 0.7}}}))
+        (d / "b").write_text(json.dumps({"i2": {"gene": {"SRR1": 0.9}}}))
+        rc, _o, err = self.run_cli("-i", str(d))
+        self.assertEqual((rc, self.picked()), (0, ["SRR1", "SRR2"]), err)
+        rc, _o, err = self.run_cli("-i", str(d / "a"), "-i", str(d / "b"))
+        self.assertEqual((rc, self.picked()), (0, ["SRR1", "SRR2"]), err)
+
+    def test_several_records_are_pooled_with_a_warning_and_target_keeps_one(self):
+        path = self.write("k.json", json.dumps(
+            {"i": {"alpha": {"SRR1": 0.3, "SRR2": 0.8}, "beta": {"SRR1": 0.9}}}))
+        rc, _o, err = self.run_cli("-i", path)
+        self.assertEqual((rc, self.picked()), (0, ["SRR1", "SRR2"]))
+        self.assertIn("2 records (alpha, beta)", err)
+        self.assertEqual(self.summary()["inputs"]["records"], ["alpha", "beta"])
+        rc, _o, err = self.run_cli("-i", path, "--target", "alpha")
+        self.assertEqual((rc, self.picked()), (0, ["SRR2", "SRR1"]))
+        self.assertNotIn("records (", err)
+        rc, _o, err = self.run_cli("-i", path, "--target", "gamma")
         self.assertEqual(rc, 1)
-        self.assertIn("no score file for target 'geneC'", err)
+        self.assertIn("alpha, beta", err)
 
-    def test_bad_targets_are_refused(self):
-        self.write("a.json", {"target": "../evil", "scores": {"SRR1": 0.9}})
-        with self.assertRaisesRegex(ValueError, "cannot be used as a file name"):
-            hk.find_score_files([self.dir])
-        (self.dir / "a.json").unlink()
-        self.write("a.json", {"target": "g", "scores": {"SRR1": 0.9}})
-        self.write("b.json", {"target": "g", "scores": {"SRR2": 0.9}})
-        with self.assertRaisesRegex(ValueError, "in two score files"):
-            hk.find_score_files([self.dir])
 
-    def test_a_named_file_that_is_not_scores_is_an_error_not_skipped(self):
-        p = self.write("summary.json", {"ns5": {"n": 1}})
-        with self.assertRaisesRegex(ValueError, "not a harvest score file"):
-            hk.find_score_files([p])
+class TestLexicmap(Base):
+    def table(self):
+        return self.write("hits.tsv", LEX_HEADER + lex_row("SRR1", 100.0) + lex_row("SRR2", 55.5)
+                          + lex_row("SRR2", 55.5) + lex_row("SRR3", 91.0))
+
+    def test_the_default_score_is_qcovgnm_on_its_own_scale(self):
+        rc, out, err = self.run_cli("-i", self.table(), "--bin", "90:100:5")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.picked(), ["SRR1", "SRR3"])
+        self.assertIn("qcovGnm: 55.5 to 100", out)
+
+    def test_bins_on_the_wrong_scale_say_so(self):
+        rc, _o, err = self.run_cli("-i", self.table(), "--bin", "0.9:1.0:5")
+        self.assertEqual(rc, 1)
+        self.assertIn("no bin overlaps the scores present (qcovGnm: 55.5 to 100)", err)
+        self.assertEqual(self.picked(), [])
+
+    def test_the_filtered_table_holds_the_chosen_rows_and_tiles_unchanged(self):
+        table = self.table()
+        rc, _o, err = self.run_cli("-i", table, "--bin", "50:60:5", "--filtered-table")
+        self.assertEqual(rc, 0, err)
+        filtered = self.out.with_name("cohort.filtered.tsv")
+        self.assertEqual(filtered.read_text(), LEX_HEADER + lex_row("SRR2", 55.5) * 2)
+
+        ref = self.write("ref.fasta", f">gene\n{REF}\n")
+        aln = self.tmp / "aln.fasta"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.main(["tile", "--ref", ref, "--input", str(filtered), "-o", str(aln),
+                           "--accession-table"])
+        self.assertEqual(rc, 0)
+        rows = aln.with_name("aln.accessions.tsv").read_text().splitlines()[1:]
+        self.assertEqual([r.split("\t")[0] for r in rows], ["SRR2"])
+        self.assertEqual(rows[0].split("\t")[tiler.TABLE_COLUMNS.index("hsps_merged")], "2")
+
+    def test_the_filtered_table_goes_where_it_is_told(self):
+        named = self.tmp / "elsewhere" / "subset.tsv"
+        rc, _o, err = self.run_cli("-i", self.table(), "--filtered-table", str(named))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(named.read_text().count("\n"), 5)
+        self.assertEqual([p.name for p in self.out.parent.iterdir() if "filtered" in p.name], [])
+
+    def test_a_filtered_table_needs_a_lexicmap_table(self):
+        rc, _o, err = self.run_cli("-i", self.kmindex({"SRR1": 0.9}), "--filtered-table")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs a LexicMap table", err)
+
+    def test_target_keeps_one_query(self):
+        path = self.write("two.tsv", LEX_HEADER + lex_row("SRR1", 90, "a") + lex_row("SRR2", 80, "b"))
+        rc, _o, err = self.run_cli("-i", path)
+        self.assertEqual((rc, self.picked()), (0, ["SRR1", "SRR2"]))
+        self.assertIn("2 queries", err)
+        rc, _o, err = self.run_cli("-i", path, "--target", "b", "--filtered-table")
+        self.assertEqual((rc, self.picked()), (0, ["SRR2"]))
+        self.assertEqual(self.out.with_name("cohort.filtered.tsv").read_text(),
+                         LEX_HEADER + lex_row("SRR2", 80, "b"))
+
+
+class TestOtherTables(Base):
+    def test_any_table_with_an_accession_column_bins_on_a_named_column(self):
+        path = self.write("joined.tsv", "accession\tcountry\tbest_score\n"
+                                        "SRR1\tUS\t0.2\nSRR2\tKE\t0.95\nSRR3\tIN\t0.6\n")
+        rc, _o, err = self.run_cli("-i", path, "--column", "best_score", "--bin", "0.5:1:5")
+        self.assertEqual((rc, self.picked()), (0, ["SRR2", "SRR3"]), err)
+        self.assertEqual(self.summary()["settings"]["column"], "best_score")
+
+    def test_without_a_column_it_passes_through_in_file_order(self):
+        path = self.write("joined.tsv", "accession\tcountry\nSRR2\tKE\nSRR1\tUS\nSRR2\tKE\n")
+        rc, _o, err = self.run_cli("-i", path)
+        self.assertEqual((rc, self.picked()), (0, ["SRR2", "SRR1"]), err)
+
+    def test_bins_without_a_score_column_is_a_usage_error(self):
+        path = self.write("joined.tsv", "accession\tcountry\nSRR2\tKE\n")
+        rc, _o, err = self.run_cli("-i", path, "--bin", "0:1:5")
+        self.assertEqual(rc, 2)
+        self.assertIn("--column", err)
+
+    def test_a_bare_list_passes_through(self):
+        rc, _o, err = self.run_cli("-i", self.write("l.txt", "SRR9\nSRR1\nSRR9\n"))
+        self.assertEqual((rc, self.picked()), (0, ["SRR9", "SRR1"]), err)
+
+    def test_an_unrecognised_input_is_exit_1_with_the_accepted_kinds(self):
+        rc, _o, err = self.run_cli("-i", self.write("x.fa", ">g\nACGT\n"))
+        self.assertEqual(rc, 1)
+        self.assertIn("LexicMap table", err)
+        self.assertEqual(self.summary()["run"]["status"], "failed")
+
+
+class TestOutputsAndExit(Base):
+    def test_only_the_list_and_its_summary_are_written(self):
+        rc, _o, err = self.run_cli("-i", self.kmindex({"SRR1": 0.9}))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in self.out.parent.iterdir()),
+                         ["cohort.summary.json", "cohort.txt"])
+
+    def test_the_summary_holds_bin_counts_and_no_accession(self):
+        scores = {f"SRR{i:04d}": (i % 100 + 1) / 100 for i in range(2000)}
+        rc, _o, err = self.run_cli("-i", self.kmindex(scores),
+                                   "--bin", "0.5:1.0:300", "--bin", "0.0:0.5:5000")
+        self.assertEqual(rc, 0, err)
+        text = self.out.with_suffix(".summary.json").read_text()
+        self.assertNotIn("SRR", text)
+        self.assertLess(len(text), 4096)
+        s = json.loads(text)
+        self.assertEqual(list(s), ["schema", "tool", "inputs", "settings", "run", "discards",
+                                   "cohort"])
+        self.assertEqual(s["cohort"]["bins"], [
+            {"lo": 0.5, "hi": 1.0, "requested": 300, "available": 1020, "selected": 300},
+            {"lo": 0.0, "hi": 0.5, "requested": 5000, "available": 980, "selected": 980}])
+        self.assertEqual(s["discards"]["bins"]["underfilled"], 1)
+        self.assertEqual((s["cohort"]["available"], s["cohort"]["selected"]), (2000, 1280))
+        self.assertEqual(s["inputs"]["format"], "kmindex_json")
+
+    def test_an_empty_selection_is_exit_1_unless_allowed(self):
+        k = self.kmindex({"SRR1": 0.9})
+        rc, _o, err = self.run_cli("-i", k, "--bin", "0.1:0.2:5")
+        self.assertEqual(rc, 1)
+        self.assertIn("--allow-empty", err)
+        self.assertEqual(self.summary()["run"]["exit_code"], 1)
+        rc, _o, err = self.run_cli("-i", k, "--bin", "0.1:0.2:5", "--allow-empty")
+        self.assertEqual((rc, self.picked()), (0, []))
+
+    def test_usage_errors(self):
+        k = self.kmindex({"SRR1": 0.9})
+        for argv in (["-i", k, "--bin", "nonsense"],
+                     ["-i", k, "--bin", "0:0.6:1", "--bin", "0.5:1:1"],
+                     ["-i", k, "--filtered-table", str(self.out)]):
+            rc, _o, _e = self.run_cli(*argv)
+            self.assertEqual(rc, 2, argv)
+        rc, _o, err = self.run_cli("-i", k, "--bin", "0:0.9:1", "--bin", "0.9:1:1")
+        self.assertEqual(rc, 2, "0.9 is the top score, so both bins would hold it")
+        self.assertIn("overlap", err)
+
+    def test_the_removed_interface_is_gone(self):
+        for argv in (["--scores", "x"], ["--out-dir", "d"]):
+            rc, _o, _e = self.run_cli("-i", self.kmindex({"SRR1": 0.9}), *argv)
+            self.assertEqual(rc, 2, argv)
 
 
 if __name__ == "__main__":

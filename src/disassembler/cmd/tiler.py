@@ -40,17 +40,20 @@ What it does, in order:
      divergent enough (median pident < 85% or cov < 0.60) that `logan-walker` is the better
      route.
 
-Outputs, all at `<out-prefix>`:
+Outputs. `-o FILE` names the one default output; the rest are written on request, to the
+path given or, with the flag alone, to a name derived from `-o`:
 
-  .clean.msa.fasta              collapsed clean haplotypes, with rank and count
-  .clean.haplotypes.tsv         mutation audit, frequencies, sample accessions
-  .clean.accessions.fasta       uncollapsed full-length clean accessions
-  .clean_expanded.accessions.fasta   clean cohort including partials
-  .flagged.accessions.fasta     stops, frameshifts, low coverage, mixed HSPs
-  .cohort_ledger.tsv            --cohort-ledger only: the summary's records[] as a TSV
-  .summary.json                 quantiles, cohort breakdown, multi-HSP rescue counts
-  .clean.a2m                    NUCLEOTIDE A2M of the reference plus tier 1; translate it
-                                before use with protein MSA models
+  -o FILE              the alignment: the reference row, then each distinct clean
+                       full-length row with its count
+  --per-accession      the same alignment before collapsing: the reference row, then one
+                       row per clean accession (--include-partials adds tier 2)
+  --catalogue          one line per haplotype: mutations, class, frequency, samples
+  --accession-table    one line per accession: its verdict, and the haplotype it joined
+  --flagged            the rows of tiers 3 to 6
+  --a2m                NUCLEOTIDE A2M of the alignment; translate before use with protein
+                       MSA models
+  <-o stem>.summary.json   unless --no-summary: run-level counts and quantiles, nothing
+                           per accession
 
 Every row is projected onto the reference grid, so the FASTA and MSA outputs are already
 column-aligned at reference length and need no MAFFT. A position no HSP covers, or that the
@@ -65,6 +68,8 @@ import json
 
 from disassembler import __version__
 from disassembler import galaxy
+from disassembler import helptext
+from disassembler import outputs
 from disassembler import summary as summary_io
 import time
 import argparse
@@ -79,7 +84,6 @@ from typing import NamedTuple
 
 from disassembler.textio import open_text, text_stream
 from disassembler.validators import (
-    file_safe_name,
     fraction,
     non_negative_int,
     percentage,
@@ -116,8 +120,7 @@ def codon_table_for(genetic_code: int = 11) -> dict:
 CODON_TABLE_11 = codon_table_for(11)
 
 def get_galaxy_api_key(api_key: str = None, key_file: str = None) -> str:
-    """The Galaxy API key. One implementation, in `disassembler.galaxy`; this name
-    stays because the tests and `harvest` both reach for it."""
+    """The Galaxy API key, for `-d/--dataset`. Implemented in `disassembler.galaxy`."""
     return galaxy.api_key(api_key, key_file)
 
 
@@ -283,7 +286,7 @@ def check_dataset_ready(dataset_id: str, state) -> None:
 # to the frameshift tier, never counts as covered, and never splits a haplotype.
 INDEL_EDGE_WINDOW = 10
 # How many conflicting positions a row names before it is elided. The count is always exact;
-# this bounds the ledger cell and the summary record (docs/summaries.md, 1 KB per record).
+# this bounds the accession table's `conflict_sites` cell.
 CONFLICT_REPORT_LIMIT = 10
 
 # A disagreement counts only if **at least one** of the two HSPs spans this many reference bases.
@@ -478,97 +481,25 @@ def shannon_bits(counts) -> float:
     return h
 
 
-class StagedOutputs:
-    """Writes every bulk output to `<name>.part` and renames them in only on success.
+# On-request outputs: name -> (word, extension) of the path derived from -o.
+OPTIONAL = {
+    "per_accession": ("accessions", "fasta"),
+    "catalogue": ("haplotypes", "tsv"),
+    "accession_table": ("accessions", "tsv"),
+    "flagged": ("flagged", "fasta"),
+    "a2m": ("", "a2m"),
+}
 
-    The cohort files stream from the first row while the MSA, A2M, haplotype tables and
-    summary are written at the end, so opening them under their final names leaves a failed
-    rerun's cohort files beside the previous run's MSA, with nothing on disk saying which
-    belong together.
-
-    `summary.json` is deliberately NOT staged: a failed run still writes one, saying it
-    failed, which is how a reader is meant to tell (docs/summaries.md rule 4). Anything else
-    left over from an earlier run is removed on commit, so a success is always a complete,
-    self-consistent set.
-    """
-
-    # Every bulk output this stage can write, including the compatibility aliases.
-    SUFFIXES = (
-        ".clean.accessions.fasta", ".clean_expanded.accessions.fasta",
-        ".flagged.accessions.fasta", ".cohort_ledger.tsv",
-        ".clean.msa.fasta", ".msa.fasta",
-        ".clean.haplotypes.tsv", ".haplotypes.tsv",
-        ".clean.a2m", ".a2m",
-    )
-
-    def __init__(self, prefix: str):
-        self.prefix = str(prefix)
-        self.staged = []
-
-    def path(self, suffix: str):
-        assert suffix in self.SUFFIXES, suffix
-        if suffix not in self.staged:
-            self.staged.append(suffix)
-        return Path(f"{self.prefix}{suffix}.part")
-
-    def open(self, suffix: str):
-        return open(self.path(suffix), "w", encoding="utf-8")
-
-    def abort(self):
-        self.clear(self.prefix)
-
-    @classmethod
-    def clear(cls, prefix):
-        """Remove every `.part` under `prefix`, whoever wrote it.
-
-        Called from `_write_failed_summary` as well as from the stream's own handler, so a
-        failure anywhere after the stream, in the MSA or haplotype writers, leaves nothing
-        half-written either.
-        """
-        for suffix in cls.SUFFIXES:
-            Path(f"{prefix}{suffix}.part").unlink(missing_ok=True)
-
-    def commit(self):
-        for suffix in self.SUFFIXES:
-            final = Path(f"{self.prefix}{suffix}")
-            part = Path(f"{final}.part")
-            if part.exists():
-                os.replace(part, final)
-            else:
-                # An output this run did not produce, such as the A2M under --no-a2m or the
-                # ledger without --cohort-ledger. A copy from an earlier run would otherwise
-                # be read as part of this one.
-                final.unlink(missing_ok=True)
+TABLE_COLUMNS = ("accession", "coverage", "mean_pident", "status", "tier", "n_stops",
+                 "stop_codons", "hsps_merged", "indels", "n_conflicts", "conflict_sites",
+                 "haplotype_id")
 
 
-def output_stem(ref_name: str, ref_path: str) -> str:
-    """The file stem for a run's outputs: `ref_name` made safe as one path component.
-
-    `ref_name` itself is unchanged and keeps driving the query-name filter, the FASTA headers
-    and `summary.json`, because that is the name the search used and it has to keep matching.
-    """
-    return (file_safe_name(ref_name) or file_safe_name(Path(ref_path).stem) or "tiler")
-
-
-def resolve_out_prefix(out_prefix, ref_name: str) -> str:
-    """`<dir>/<ref_name>` for a directory, the path itself for a stem, `msa/<ref_name>` for
-    nothing, creating the directory in each case.
-
-    Shared with `_write_failed_summary` deliberately. The two used to resolve the prefix
-    differently, so a run that failed wrote its summary to `<dir>/.summary.json`: a dotfile,
-    under a name no wrapper looking for `<prefix>.summary.json` would find, and not the name
-    the same run would have used had it succeeded. Rule 4 of docs/summaries.md says a summary
-    is always written, which is only useful if it is written where it is looked for.
-    """
-    if not out_prefix:
-        Path("msa").mkdir(parents=True, exist_ok=True)
-        return f"msa/{ref_name}"
-    out_path = Path(out_prefix)
-    if out_path.is_dir() or str(out_prefix).endswith("/"):
-        out_path.mkdir(parents=True, exist_ok=True)
-        return str(out_path / ref_name)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    return str(out_prefix)
+def reference_row(ref_name: str, ref_len: int, ref_seq: str, count: int = None) -> str:
+    """The first record of every alignment this suite writes. `sieve` recognises it by
+    `type=reference`. The collapsed form carries the number of rows behind it."""
+    n = "" if count is None else f" count={count}"
+    return f">REFERENCE_{ref_name} len={ref_len}{n} type=reference\n{ref_seq}\n"
 
 
 def tile_accession_hsps(hsps: list, ref_len: int, min_pident: float, min_coverage: float,
@@ -1079,6 +1010,49 @@ def find_internal_stops_with_indels(seq: str, ref_len: int, indels: list,
             stop_positions.append(ref_pos // 3 + 1)
     return stop_positions
 
+def reference_frame(ref_seq: str, codon_table: dict, non_coding: bool = False) -> tuple:
+    """`(is_cds, has_terminal_stop, in-frame stop codons)` for a reference.
+
+    A length that is not a multiple of 3 is non-coding whatever was asked. The stop scan
+    leaves out the last codon, which may be the gene's own stop.
+    """
+    if non_coding or len(ref_seq) % 3 != 0:
+        return False, False, []
+    stops = find_internal_stops(ref_seq.upper(), len(ref_seq), codon_table)
+    return True, translate_nt(ref_seq, codon_table).endswith("*"), stops
+
+
+class Verdict(NamedTuple):
+    in_frame: list       # trusted indels that leave the frame intact
+    frameshifts: list    # trusted indels of every lasting frame shift
+    stop_codons: list    # 1-based reference codon numbers
+    frame_ok: bool
+    stops_ok: bool
+
+    @property
+    def status(self) -> str:
+        """What the two rules alone say. Coverage and mixed HSPs are judged by the caller."""
+        if not self.frame_ok:
+            return "FLAGGED_FRAMESHIFT"
+        return "CLEAN_FULL_LENGTH" if self.stops_ok else "FLAGGED_PREMATURE_STOPS"
+
+
+def clean_verdict(row: str, indels: list, ref_len: int, codon_table: dict, ref_is_cds: bool,
+                  ref_has_term_stop: bool, max_internal_stops: int = 0,
+                  allow_frameshifts: bool = False) -> Verdict:
+    """The frame rule and the stop rule for one reference-grid row and its indels.
+
+    Both engines apply these. The walker's port in `walker/src/clean/` is held to the same
+    cases by `tests/fixtures/clean_rules.tsv`.
+    """
+    in_frame, frameshifts = split_by_frame(indels)
+    stops = (find_internal_stops_with_indels(row, ref_len, indels, codon_table,
+                                             ref_has_term_stop) if ref_is_cds else [])
+    return Verdict(in_frame, frameshifts, stops,
+                   frame_ok=(not ref_is_cds) or not frameshifts or allow_frameshifts,
+                   stops_ok=len(stops) <= max_internal_stops)
+
+
 def stream_lexicmap_to_msa(
     ref_path: str,
     dataset_id: str = None,
@@ -1098,9 +1072,9 @@ def stream_lexicmap_to_msa(
     full_length_only: bool = False,
     max_records: int = None,
     sample_cap: int = 10,
-    write_ledger: bool = False,
-    out_prefix: str = None,
-    write_a2m: bool = True
+    paths: dict = None,
+    include_partials: bool = False,
+    allow_empty: bool = False,
 ) -> dict:
     """
     Main streaming pipeline:
@@ -1110,7 +1084,8 @@ def stream_lexicmap_to_msa(
            no HSPs of the accession disagreeing about a base)
         2. Clean Partial (min_coverage_partial <= cov < min_coverage, same rules)
         3-6. Flagged (internal stops, low coverage, a frameshift, or mixed HSPs)
-    - Writes clean MSAs, flagged audit FASTA/TSV, and complete cohort ledger.
+    - Writes the alignment to `paths["primary"]` and whichever of the on-request outputs
+      `paths` names (see `OPTIONAL` and `outputs.resolve`).
     """
     # Which of the three inputs this run read, for `inputs.source`. A summary that does not
     # say what it consumed cannot be checked against anything.
@@ -1132,30 +1107,22 @@ def stream_lexicmap_to_msa(
     ref_len = len(ref_seq)
     codon_table = codon_table_for(genetic_code)
 
-    # `ref_len % 3 == 0` is not enough on its own: one non-coding target in three has a
-    # length that is a multiple of 3 (E. coli 16S is 1542 nt), and its own in-frame stops
-    # would be counted against every sample, perfect matches included, putting the whole
-    # cohort in FLAGGED_PREMATURE_STOPS and exiting 1 on an empty clean cohort: the right
-    # exit code for the wrong reason, and nothing pointed at the reference.
-    ref_is_cds = (not non_coding) and ref_len % 3 == 0
+    ref_is_cds, ref_has_term_stop, ref_stops = reference_frame(ref_seq, codon_table,
+                                                               non_coding)
     if not non_coding and ref_len % 3 != 0:
         print(f"[warn] {ref_name} is {ref_len} nt, not a multiple of 3, so it is treated as "
               f"non-coding: the stop and frame rules are off. Pass --non-coding to say so "
               f"deliberately, or give an in-frame CDS.", file=sys.stderr)
-    if ref_is_cds:
-        ref_stops = find_internal_stops(ref_seq.upper(), ref_len, codon_table)
-        if ref_stops:
-            raise ValueError(
-                f"the reference {ref_name} has {len(ref_stops)} in-frame stop codon(s) under "
-                f"genetic code {genetic_code} (codon(s) "
-                f"{','.join(str(s) for s in ref_stops[:10])}"
-                f"{',...' if len(ref_stops) > 10 else ''}). Every sample would be flagged for "
-                f"the reference's own stops. Give an in-frame CDS, select the right code with "
-                f"--genetic-code, or pass --non-coding."
-            )
+    if ref_stops:
+        raise ValueError(
+            f"the reference {ref_name} has {len(ref_stops)} in-frame stop codon(s) under "
+            f"genetic code {genetic_code} (codon(s) "
+            f"{','.join(str(s) for s in ref_stops[:10])}"
+            f"{',...' if len(ref_stops) > 10 else ''}). Every sample would be flagged for "
+            f"the reference's own stops. Give an in-frame CDS, select the right code with "
+            f"--genetic-code, or pass --non-coding."
+        )
     ref_aa = translate_nt(ref_seq, codon_table) if ref_is_cds else ""
-    # Only skip the final codon when the reference actually ends in a stop.
-    ref_has_term_stop = ref_aa.endswith("*")
 
     if dataset_id:
         check_dataset_ready(dataset_id,
@@ -1186,11 +1153,6 @@ def stream_lexicmap_to_msa(
         if raw is not sys.stdin.buffer:
             raw.close()
         raise
-
-    stem = output_stem(ref_name, ref_path)
-    if stem != ref_name:
-        print(f"[*] Output files are named '{stem}', from the record id {ref_name!r}.")
-    out_prefix = resolve_out_prefix(out_prefix, stem)
 
     # Read header line (skipping comment lines if any)
     while True:
@@ -1265,24 +1227,19 @@ def stream_lexicmap_to_msa(
     if idx_qlen is None:
         print(f"[*] no qlen column; skipping the reference length agreement check.")
 
-    staged = StagedOutputs(out_prefix)
-    f_clean_fa = staged.open(".clean.accessions.fasta")
-    f_clean_exp_fa = staged.open(".clean_expanded.accessions.fasta")
-    f_flagged_fa = staged.open(".flagged.accessions.fasta")
-    # `cohort_ledger.tsv` is a tabular rendering of the summary's `records[]`, which carries
-    # the same row for every accession. It is therefore **off by default** from 0.2.0 and
-    # written only under `--cohort-ledger`, for Galaxy and for spreadsheets. `flagged.tsv` is
-    # gone outright: it was a strict subset of this ledger, the rows whose status is not
-    # clean. Filter `records[]` (or the ledger) on `status` instead of either file.
-    f_cohort_tsv = None
-    if write_ledger:
-        f_cohort_tsv = staged.open(".cohort_ledger.tsv")
-        f_cohort_tsv.write("accession\tcoverage\tmean_pident\tstatus\ttier\tn_stops"
-                           "\tstop_codons\thsps_merged\tindels\tconflict_sites\n")
-    # One record per accession, appended as the stream runs so the summary costs no more
-    # memory than the stage already uses. Spliced into records[] at the end.
-    records = summary_io.Records(out_prefix)
-    emit_record = records.add
+    staged = outputs.Staged()
+    f_acc = f_flagged = f_table = None
+    if paths["per_accession"]:
+        f_acc = staged.open(paths["per_accession"])
+        f_acc.write(reference_row(ref_name, ref_len, ref_seq))
+    if paths["flagged"]:
+        f_flagged = staged.open(paths["flagged"])
+    if paths["accession_table"]:
+        f_table = staged.open(paths["accession_table"])
+        f_table.write("\t".join(TABLE_COLUMNS) + "\n")
+    # A haplotype's id is its rank, known only at the end. Table rows carry the order of
+    # first appearance until then and are rewritten once.
+    hap_first_seen = {}
 
     # Tracking & State. A clean haplotype is keyed by its row AND its trusted indels: an
     # insertion has no column in the row, so two accessions that differ only by one would
@@ -1371,15 +1328,12 @@ def stream_lexicmap_to_msa(
             all_pids.append(mean_pid)
 
         trusted = [e for e in tiling.indels if not e.edge]
-        _in_frame, frameshifts = split_by_frame(tiling.indels)
         indel_str = ",".join(e.notation() for e in tiling.indels) if tiling.indels else "None"
         indel_tag = f" indels={indel_str}" if tiling.indels else ""
 
-        # Check premature stop codons in coding body
-        stop_codons = (find_internal_stops_with_indels(merged_seq, ref_len, tiling.indels,
-                                                       codon_table, ref_has_term_stop)
-                       if ref_is_cds else [])
-        n_stops = len(stop_codons)
+        verdict = clean_verdict(merged_seq, tiling.indels, ref_len, codon_table, ref_is_cds,
+                                ref_has_term_stop, max_internal_stops, allow_frameshifts)
+        stop_codons, n_stops = verdict.stop_codons, len(verdict.stop_codons)
         stop_str = ",".join(str(p) for p in stop_codons) if stop_codons else "None"
 
         if cov >= 0.50:
@@ -1391,7 +1345,7 @@ def stream_lexicmap_to_msa(
         # complete coverage of the reference (every position tiled), not merely min_coverage.
         # A frameshift is judged on the indels themselves: the row stays on the reference grid,
         # so it never shows one as a run of stop codons. Only a shift lasting
-        # FRAMESHIFT_MIN_SPAN bases counts. --allow-frameshift-alts waives that tier only;
+        # FRAMESHIFT_MIN_SPAN bases counts. --allow-frameshifts waives that tier only;
         # premature stops still flag.
         # Positions where this accession's own HSPs placed different bases. The
         # tiler picked one by depth, but which allele the sample carries is not something the
@@ -1401,13 +1355,7 @@ def stream_lexicmap_to_msa(
                         + (",..." if len(conflicts) > CONFLICT_REPORT_LIMIT else "")) if conflicts else "None"
         count_conflict_sites += len(conflicts)
 
-        stops_ok = n_stops <= max_internal_stops
-        # The frame rule applies to a coding reference only. For an rRNA, ITS, UTR
-        # or intergenic marker the tool already switches the stop scan off and has
-        # NonCoding_* haplotype classes, but any accession with a 1 or 2 nt indel lasting 30
-        # bases was still filed FLAGGED_FRAMESHIFT at exit 0, so the indel allele could never
-        # reach the clean cohort and NonCoding_Variant could never describe an indel.
-        frame_ok = (not ref_is_cds) or not frameshifts or allow_frameshifts
+        stops_ok, frame_ok = verdict.stops_ok, verdict.frame_ok
         mixed_ok = not conflicts or allow_mixed
         if tiling.covered and cov >= full_cov and stops_ok and frame_ok and mixed_ok:
             status = "CLEAN_FULL_LENGTH"
@@ -1421,6 +1369,7 @@ def stream_lexicmap_to_msa(
                 count_clean_full_with_indels += 1
 
             key = (merged_seq, tuple(e.notation() for e in trusted))
+            hap_token = f"#{hap_first_seen.setdefault(key, len(hap_first_seen))}"
             clean_full_haps[key] += 1
             clean_full_pident_sum[key] += mean_pid
             hap_indels.setdefault(key, trusted)
@@ -1428,14 +1377,17 @@ def stream_lexicmap_to_msa(
             if len(samples) < sample_cap and acc not in samples:
                 samples.append(acc)
 
-            f_clean_fa.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} status=CLEAN_FULL_LENGTH{indel_tag}\n{merged_seq}\n")
-            f_clean_exp_fa.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} status=CLEAN_FULL_LENGTH{indel_tag}\n{merged_seq}\n")
+            if f_acc is not None:
+                f_acc.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} "
+                            f"status=CLEAN_FULL_LENGTH{indel_tag}\n{merged_seq}\n")
 
         elif tiling.covered and cov >= min_coverage_partial and stops_ok and frame_ok and mixed_ok:
             status = "CLEAN_PARTIAL"
             tier = 2
             count_clean_partial += 1
-            f_clean_exp_fa.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} status=CLEAN_PARTIAL{indel_tag}\n{merged_seq}\n")
+            if f_acc is not None and include_partials:
+                f_acc.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} "
+                            f"status=CLEAN_PARTIAL{indel_tag}\n{merged_seq}\n")
 
         # Coverage decides before the frame and stop rules do. Below the partial threshold
         # there is too little of the gene on the grid to tell a real frameshift or premature
@@ -1450,8 +1402,9 @@ def stream_lexicmap_to_msa(
             # One writer for the four flagged tiers; they differed only in the label and in
             # what each adds after it, and the same line was written out four times.
             def flag(label, extra=""):
-                f_flagged_fa.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} flag={label}"
-                                   f"{extra}{indel_tag}\n{merged_seq}\n")
+                if f_flagged is not None:
+                    f_flagged.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} flag={label}"
+                                    f"{extra}{indel_tag}\n{merged_seq}\n")
 
             if not tiling.covered or cov < min_coverage_partial:
                 status, tier = "LOW_COVERAGE_FRAGMENT", 4
@@ -1470,28 +1423,11 @@ def stream_lexicmap_to_msa(
                 count_flagged_mixed += 1
                 flag("MIXED_HSPS", f" conflicts={len(conflicts)} sites={conflict_str}")
 
-        if f_cohort_tsv is not None:
-            f_cohort_tsv.write(f"{acc}\t{cov:.4f}\t{mean_pid:.2f}\t{status}\t{tier}"
-                               f"\t{n_stops}\t{stop_str}\t{len(hsps)}\t{indel_str}"
-                               f"\t{conflict_str}\n")
-        # The same row, into the summary's records[]. This is the per-accession layer the
-        # walker has always had in its own summary and this pathway kept in a side file, so
-        # a consumer needed two parsers to ask one question (docs/summaries.md).
-        emit_record({
-            "acc": acc,
-            "status": status,
-            "tier": tier,
-            "coverage": round(cov, 4),
-            "mean_pident": round(mean_pid, 2),
-            "hsps_merged": len(hsps),
-            "n_stops": n_stops,
-            "stop_codons": stop_str,
-            "indels": indel_str,
-            "n_conflicts": len(conflicts),
-            "conflict_sites": conflict_str,
-            "seq_sha256": summary_io.seq_sha256(merged_seq),
-            "length": len(merged_seq.replace("-", "")),
-        })
+        if f_table is not None:
+            f_table.write(f"{acc}\t{cov:.4f}\t{mean_pid:.2f}\t{status}\t{tier}"
+                          f"\t{n_stops}\t{stop_str}\t{len(hsps)}\t{indel_str}"
+                          f"\t{len(conflicts)}\t{conflict_str}"
+                          f"\t{hap_token if tier == 1 else ''}\n")
 
     def check_download_complete():
         """Raise if a Galaxy body stopped short of its Content-Length.
@@ -1688,7 +1624,7 @@ def stream_lexicmap_to_msa(
 
     except BaseException:
         # Whatever went wrong, this run's half-written outputs do not survive it.
-        for fh in (f_clean_fa, f_clean_exp_fa, f_flagged_fa, f_cohort_tsv):
+        for fh in (f_acc, f_flagged, f_table):
             if fh is not None:
                 fh.close()
         staged.abort()
@@ -1702,12 +1638,9 @@ def stream_lexicmap_to_msa(
             stream.detach()
         else:
             stream.close()
-        f_clean_fa.close()
-        f_clean_exp_fa.close()
-        f_flagged_fa.close()
-        if f_cohort_tsv is not None:
-            f_cohort_tsv.close()
-        records.close()
+        for fh in (f_acc, f_flagged, f_table):
+            if fh is not None:
+                fh.close()
 
     total_time = time.time() - start_time
 
@@ -1801,159 +1734,141 @@ def stream_lexicmap_to_msa(
     coverage_independent = coverage_independent_haplotypes(
         clean_full_haps, hap_indels, ref_seq, ref_len)
 
-    msa_clean_fasta = staged.path(".clean.msa.fasta")
-    msa_compat_fasta = staged.path(".msa.fasta")
-    counts_tsv_path = staged.path(".clean.haplotypes.tsv")
-    counts_compat_tsv = staged.path(".haplotypes.tsv")
-    summary_json_path = Path(f"{out_prefix}.summary.json")
+    print(f"\n---> Writing the alignment to '{paths['primary']}'...")
 
-    print(f"\n---> Emitting clean alignments and cohort tables to '{out_prefix}'...")
+    def hap_id(rank):
+        return f"haplotype_{rank:05d}"
 
-    # Write clean MSA FASTA
-    # One pass, two files. The compat alias is byte-identical, so it is written from the
-    # same formatting rather than regenerated.
-    with open(msa_clean_fasta, "w", encoding="utf-8") as f_fa, \
-         open(msa_compat_fasta, "w", encoding="utf-8") as f_fa_compat:
-        def _w(s):
-            f_fa.write(s)
-            f_fa_compat.write(s)
-
-        _w(f">REFERENCE_{ref_name} len={ref_len} count={count_clean_full} type=reference\n{ref_seq}\n")
+    with staged.open(paths["primary"]) as f_fa:
+        f_fa.write(reference_row(ref_name, ref_len, ref_seq, count_clean_full))
         for rank, ((seq, indels), count) in enumerate(sorted_haplotypes, 1):
             freq = count / count_clean_full if count_clean_full > 0 else 0
             is_wt = (seq == ref_seq and not indels)
             tag = "WT" if is_wt else f"variant_rank_{rank}"
             # An insertion has no column, so the row alone cannot show it; the header does.
             indel_tag = f" indels={','.join(indels)}" if indels else ""
-            _w(f">haplotype_{rank:05d} count={count} freq={freq:.5f} tag={tag}{indel_tag}\n{seq}\n")
+            f_fa.write(f">{hap_id(rank)} count={count} freq={freq:.5f} tag={tag}{indel_tag}\n"
+                       f"{seq}\n")
 
-    if write_a2m:
-        with staged.open(".clean.a2m") as f_a2m, staged.open(".a2m") as f_a2m_compat:
-            for f in [f_a2m, f_a2m_compat]:
-                f.write(f">{ref_name}/1-{ref_len}\n{ref_seq}\n")
-                for rank, ((seq, _indels), count) in enumerate(sorted_haplotypes, 1):
-                    f.write(f">hap_{rank}_count_{count}/1-{ref_len}\n{seq}\n")
+    if paths["a2m"]:
+        with staged.open(paths["a2m"]) as f:
+            f.write(f">{ref_name}/1-{ref_len}\n{ref_seq}\n")
+            for rank, ((seq, _indels), count) in enumerate(sorted_haplotypes, 1):
+                f.write(f">hap_{rank}_count_{count}/1-{ref_len}\n{seq}\n")
 
-    top_preview = []
-    # One computation pass, two files. The loop body translates the haplotype and diffs it
-    # against the reference per position; running it again for the byte-identical compat
-    # alias was measured at 30% of this stage's runtime on a 2,000-haplotype cohort.
-    with open(counts_tsv_path, "w", encoding="utf-8") as f_tsv, \
-         open(counts_compat_tsv, "w", encoding="utf-8") as f_tsv_compat:
-        def _wt(s):
-            f_tsv.write(s)
-            f_tsv_compat.write(s)
+    if f_table is not None:
+        # Second pass over the table: first-seen order -> the id the alignment uses.
+        final_id = {}
+        for rank, (key, _count) in enumerate(sorted_haplotypes, 1):
+            final_id[f"#{hap_first_seen[key]}"] = hap_id(rank)
+        part = staged.part(paths["accession_table"])
+        tmp = part.with_name(part.name + ".ids")
+        with open(part, encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as dst:
+            dst.write(next(src))
+            for line in src:
+                head, _tab, token = line.rstrip("\n").rpartition("\t")
+                dst.write(f"{head}\t{final_id.get(token, '')}\n")
+        os.replace(tmp, part)
 
-        headers = [
-            "haplotype_id", "rank", "count", "frequency", "mean_pident",
-            "coverage_pct", "num_nt_muts", "nt_mutations",
-            "num_aa_muts", "aa_mutations", "mutation_class",
-            "representative_samples", "sequence"
-        ]
-        _wt("\t".join(headers) + "\n")
+    def describe(rank, key, count):
+        """One haplotype's catalogue row, as a dict."""
+        seq, indel_strs = key
+        indels = hap_indels[key]
+        freq = count / count_clean_full if count_clean_full > 0 else 0
+        mean_pid = clean_full_pident_sum[key] / count if count > 0 else 0
+        deleted = sum(e.length for e in indels if e.kind == "del")
+        cov_pct = (sum(1 for c in seq if c != '-') + deleted) / ref_len * 100.0
 
-        for rank, (key, count) in enumerate(sorted_haplotypes, 1):
-            seq, indel_strs = key
-            indels = hap_indels[key]
-            freq = count / count_clean_full if count_clean_full > 0 else 0
-            mean_pid = clean_full_pident_sum[key] / count if count > 0 else 0
-            deleted = sum(e.length for e in indels if e.kind == "del")
-            cov_pct = (sum(1 for c in seq if c != '-') + deleted) / ref_len * 100.0
+        # An ambiguity code is missing information, not a change.
+        nt_muts = []
+        for i, (r_char, h_char) in enumerate(zip(ref_seq, seq)):
+            if h_char != '-' and h_char != r_char and h_char in "ACGT" and r_char in "ACGT":
+                nt_muts.append(f"{i+1}{r_char}>{h_char}")
+        nt_muts.extend(indel_strs)
 
-            # An ambiguity code is missing information, not a change. `N` used to be
-            # reported as a substitution and, through `codon_table.get(codon, 'X')`, as an
-            # `X` residue classed Missense.
-            nt_muts = []
-            for i, (r_char, h_char) in enumerate(zip(ref_seq, seq)):
-                if h_char != '-' and h_char != r_char and h_char in "ACGT" and r_char in "ACGT":
-                    nt_muts.append(f"{i+1}{r_char}>{h_char}")
-            nt_muts.extend(indel_strs)
+        aa_muts = []
+        if seq == ref_seq and not indels:
+            mut_class = "WT"
+        elif ref_is_cds:
+            # The indels' own protein effect, from the sample's sequence rather than from
+            # the reference grid, plus the codons it already accounts for.
+            indel_aa, covered_codons = indel_protein_changes(
+                ref_seq, seq, ref_aa, indels, codon_table)
+            h_aa = translate_nt(seq, codon_table)
+            for r_idx, (r_a, h_a) in enumerate(zip(ref_aa, h_aa)):
+                if r_idx in covered_codons:
+                    continue
+                if h_a != '-' and h_a != r_a and h_a != 'X' and r_a != 'X':
+                    aa_muts.append(f"{r_a}{r_idx+1}{h_a}")
+            aa_muts.extend(indel_aa)
+            aa_muts.sort(key=lambda s: int("".join(c for c in s if c.isdigit())[:9] or 0))
 
-            aa_muts = []
-            if seq == ref_seq and not indels:
-                mut_class = "WT"
-            elif ref_is_cds:
-                # The indels' own protein effect, from the sample's sequence rather
-                # than from the reference grid, plus the codons it already accounts for.
-                indel_aa, covered_codons = indel_protein_changes(
-                    ref_seq, seq, ref_aa, indels, codon_table)
-                h_aa = translate_nt(seq, codon_table)
-                for r_idx, (r_a, h_a) in enumerate(zip(ref_aa, h_aa)):
-                    if r_idx in covered_codons:
-                        continue
-                    if h_a != '-' and h_a != r_a and h_a != 'X' and r_a != 'X':
-                        aa_muts.append(f"{r_a}{r_idx+1}{h_a}")
-                aa_muts.extend(indel_aa)
-                aa_muts.sort(key=lambda s: int("".join(c for c in s if c.isdigit())[:9] or 0))
-
-                if indels:
-                    # The class reports the most severe change. A frameshift only reaches the
-                    # clean tiers under --allow-frameshift-alts.
-                    if any(a.endswith("*") for a in aa_muts):
-                        mut_class = "Nonsense"
-                    elif split_by_frame(indels)[1]:
-                        mut_class = "Frameshift"
-                    else:
-                        mut_class = "InFrameIndel"
-                elif not aa_muts and not nt_muts:
-                    # NOT "WT": `seq == ref_seq` was ruled out above, so this sequence
-                    # matches the reference everywhere it is COVERED and differs only
-                    # where it is not. Labelling it WT made this table disagree with
-                    # summary.json's wildtype_count, which counts exact matches only.
-                    mut_class = "WT_partial"
-                elif not aa_muts:
-                    mut_class = "Synonymous"
-                elif any(a.endswith("*") for a in aa_muts):
+            if indels:
+                # The most severe change. A frameshift only reaches tier 1 under
+                # --allow-frameshifts.
+                if any(a.endswith("*") for a in aa_muts):
                     mut_class = "Nonsense"
+                elif split_by_frame(indels)[1]:
+                    mut_class = "Frameshift"
                 else:
-                    # Everything left has amino-acid changes and none is a stop. The old
-                    # `elif aa_muts` / `else: "Complex"` pair could not reach Complex:
-                    # the two arms above consume every `not aa_muts` case, so `aa_muts`
-                    # is always truthy here.
-                    mut_class = "Missense"
-            elif not nt_muts:
-                mut_class = "NonCoding_WT_partial"
+                    mut_class = "InFrameIndel"
+            elif not aa_muts and not nt_muts:
+                # Matches the reference wherever it is covered, and is not covered everywhere.
+                mut_class = "WT_partial"
+            elif not aa_muts:
+                mut_class = "Synonymous"
+            elif any(a.endswith("*") for a in aa_muts):
+                mut_class = "Nonsense"
             else:
-                mut_class = "NonCoding_Variant"
+                mut_class = "Missense"
+        elif not nt_muts:
+            mut_class = "NonCoding_WT_partial"
+        else:
+            mut_class = "NonCoding_Variant"
 
-            nt_mut_str = ",".join(nt_muts) if nt_muts else "WT"
-            aa_mut_str = ",".join(aa_muts) if aa_muts else (
-                "WT" if mut_class in ("WT", "WT_partial", "Synonymous") else "NA")
-            samples_str = ",".join(clean_full_samples[key])
+        return {
+            "rank": rank, "count": count, "freq": freq, "mean_pid": mean_pid,
+            "cov_pct": cov_pct, "n_nt": len(nt_muts), "n_aa": len(aa_muts),
+            "mut_class": mut_class,
+            "nt_muts": ",".join(nt_muts) if nt_muts else "WT",
+            "aa_muts": ",".join(aa_muts) if aa_muts else (
+                "WT" if mut_class in ("WT", "WT_partial", "Synonymous") else "NA"),
+            "samples": ",".join(clean_full_samples[key]),
+        }
 
-            row_data = [
-                f"haplotype_{rank:05d}",
-                str(rank),
-                str(count),
-                f"{freq:.6f}",
-                f"{mean_pid:.2f}",
-                f"{cov_pct:.2f}",
-                str(len(nt_muts)),
-                nt_mut_str,
-                str(len(aa_muts)),
-                aa_mut_str,
-                mut_class,
-                samples_str,
-                seq
-            ]
-            _wt("\t".join(row_data) + "\n")
-
+    # The ten most common are described for the summary and the printed table whatever was
+    # asked for; the rest only when the catalogue is.
+    top_preview = []
+    f_cat = staged.open(paths["catalogue"]) if paths["catalogue"] else None
+    try:
+        if f_cat is not None:
+            f_cat.write("\t".join([
+                "haplotype_id", "rank", "count", "frequency", "mean_pident", "coverage_pct",
+                "num_nt_muts", "nt_mutations", "num_aa_muts", "aa_mutations",
+                "mutation_class", "representative_samples"]) + "\n")
+        for rank, (key, count) in enumerate(sorted_haplotypes, 1):
+            if f_cat is None and rank > 10:
+                break
+            d = describe(rank, key, count)
+            if f_cat is not None:
+                f_cat.write("\t".join([
+                    hap_id(rank), str(rank), str(count), f"{d['freq']:.6f}",
+                    f"{d['mean_pid']:.2f}", f"{d['cov_pct']:.2f}", str(d["n_nt"]),
+                    d["nt_muts"], str(d["n_aa"]), d["aa_muts"], d["mut_class"],
+                    d["samples"]]) + "\n")
             if rank <= 10:
-                top_preview.append({
-                    "rank": rank,
-                    "count": count,
-                    "freq": freq,
-                    "mut_class": mut_class,
-                    "nt_muts": nt_mut_str,
-                    "aa_muts": aa_mut_str,
-                    "samples": samples_str
-                })
+                top_preview.append({k: d[k] for k in (
+                    "rank", "count", "freq", "mut_class", "nt_muts", "aa_muts", "samples")})
+    finally:
+        if f_cat is not None:
+            f_cat.close()
 
     # The shared contract (docs/summaries.md). Without the provenance blocks, two summaries
     # written at different thresholds are indistinguishable on disk.
     n_flagged = (count_flagged_stops + count_flagged_low_cov + count_flagged_frameshift
                  + count_flagged_mixed)
     n_clean = count_clean_full + count_clean_partial
+    exit_code = (outputs.EX_OK if count_clean_full > 0 or allow_empty else outputs.EX_FAIL)
     summary_data = {
         "schema": summary_io.SCHEMA,
         "tool": summary_io.tool("tiler", __version__),
@@ -1978,14 +1893,15 @@ def stream_lexicmap_to_msa(
             "require_full_length": full_length_only,
             "max_records": max_records,
             "samples_per_haplotype": sample_cap,
-            "is_cds": ref_is_cds,
+            "include_partials": include_partials,
         },
         "run": summary_io.run_block(
-            status=summary_io.status_of(total_accessions, n_clean),
+            status=summary_io.status_of(total_accessions, count_clean_full),
             started=start_time,
             wall_seconds=total_time,
             n_records=total_accessions,
-            n_ok=n_clean,
+            n_ok=count_clean_full,
+            exit_code=exit_code,
         ),
         # Every row and every accession the run threw away. All three row counters existed
         # before 0.2.0 and were printed but never recorded, so a run that discarded most of
@@ -2030,22 +1946,21 @@ def stream_lexicmap_to_msa(
             "top_haplotypes": top_preview,
         },
     }
-    records.close()
     # Everything written; swap the whole set in at once, then record it.
-    staged.commit()
-    summary_io.write(summary_json_path, records_file=records.path,
+    staged.commit(remove=outputs.stale(paths["primary"], paths, OPTIONAL))
+    summary_io.write(paths["summary"],
                      **{k: v for k, v in summary_data.items() if k != "schema"})
-    records.cleanup()
 
-
-    print(f"     [✓] Clean MSA FASTA       : {msa_clean_fasta} ({len(sorted_haplotypes) + 1} sequences)")
-    print(f"     [✓] Clean Full Accessions : {out_prefix}.clean.accessions.fasta ({count_clean_full:,} accessions)")
-    print(f"     [✓] Clean Expanded (>={min_coverage_partial:.0%}): {out_prefix}.clean_expanded.accessions.fasta ({count_clean_full + count_clean_partial:,} accessions)")
-    print(f"     [✓] Flagged Accessions    : {out_prefix}.flagged.accessions.fasta ({n_flagged:,} accessions)")
-    if write_ledger:
-        print(f"     [✓] Complete Cohort Ledger: {out_prefix}.cohort_ledger.tsv "
-              f"({total_accessions:,} rows)")
-    print(f"     [✓] Summary JSON          : {summary_json_path}")
+    print(f"     [✓] Alignment             : {paths['primary']} "
+          f"({len(sorted_haplotypes)} haplotypes of {count_clean_full:,} accessions, "
+          f"plus the reference row)")
+    for name, what in (("per_accession", "Per-accession rows"), ("catalogue", "Catalogue"),
+                       ("accession_table", "Accession table"), ("flagged", "Flagged rows"),
+                       ("a2m", "A2M")):
+        if paths[name]:
+            print(f"     [✓] {what:<22}: {paths[name]}")
+    if paths["summary"]:
+        print(f"     [✓] Summary JSON          : {paths['summary']}")
 
     print("\n" + "=" * 80)
     print(f" Top Clean Haplotypes ({ref_name})")
@@ -2061,137 +1976,108 @@ def stream_lexicmap_to_msa(
     return summary_data
 
 def add_parser(subparsers):
+    shared = helptext.SHARED
     parser = subparsers.add_parser(
-        "tile",
-        help="Stream LexicMap tabular hits into a tiled cohort + collapsed haplotypes.",
-        description="Stream LexicMap search results, tile multi-HSP alignments, stratify cohorts, and collapse haplotypes.",
+        "tile", tool="tile",
+        help="Tile LexicMap hits into an alignment of coding haplotypes",
+        description="Tile each accession's LexicMap hits onto a reference, and write the "
+                    "accessions as one alignment on the reference's coordinates.",
     )
-    parser.add_argument("-q", "-r", "--query", "--ref", dest="ref", type=str, required=True,
-                        help="Reference in-frame CDS FASTA (e.g. queries/query_hiv1_pol.fasta). "
-                             "Only the first record is read; its length defines the coordinate "
-                             "grid every HSP is projected onto.")
-    parser.add_argument("-d", "--dataset", type=str, default=None,
-                        help="Galaxy dataset ID to stream from over HTTP. Mutually exclusive "
-                             "with -f/-i/--file; one of the two is required.")
-    parser.add_argument("-f", "-i", "--file", "--input", dest="file", type=str, default=None,
-                        help="Local LexicMap tabular file, or '-' to read from stdin. "
-                             "Mutually exclusive with -d/--dataset.")
-    parser.add_argument("--base-url", type=str, default="https://usegalaxy.org",
-                        help="Galaxy instance base URL used with -d/--dataset "
-                             "(default: https://usegalaxy.org).")
-    parser.add_argument("--api-key", type=str, default=None,
-                        help="Galaxy API key as a literal string. If unset, the key is read "
-                             "from --api-key-file, then $GALAXY_API_KEY, then /tmp/gxy.txt.")
-    parser.add_argument("--api-key-file", type=str, default=None,
-                        help="Path to a file whose contents are the Galaxy API key. Used "
-                             "before $GALAXY_API_KEY; with neither, /tmp/gxy.txt is read. "
-                             "Ignored if --api-key is set.")
-    parser.add_argument("--min-cov", type=fraction, default=0.80,
-                        help="Clean full-length cohort gate: fraction of the reference an "
-                             "accession's merged HSPs must cover (default: 0.80 = 80%%). "
-                             "Below this, an accession falls through to the partial or "
-                             "low-coverage tier. Distinct from --msa-min-cov, which gates a "
-                             "later MSA stage in the composites.")
-    parser.add_argument("--min-cov-partial", type=fraction, default=0.50,
-                        help="Clean partial cohort gate: minimum coverage fraction for the "
-                             "expanded clean cohort (default: 0.50 = 50%%). Must be "
-                             "<= --min-cov. Anything below this is filed as a low-coverage "
-                             "fragment.")
-    parser.add_argument("--min-pident", type=percentage, default=60.0,
-                        help="Minimum percent identity for an HSP to contribute to the tiled "
-                             "reconstruction (default: 60.0%%). HSPs below this are dropped "
-                             "before the coverage gates are evaluated.")
-    parser.add_argument("--max-internal-stops", type=non_negative_int, default=0,
-                        help="Maximum premature stop codons tolerated in the CDS body before "
-                             "an accession is flagged out of the clean cohort (default: 0).")
-    parser.add_argument("--allow-frameshift-alts", action="store_true",
-                        help="Let accessions whose tiled sequence carries a frameshifting "
-                             "indel into the clean tiers instead of FLAGGED_FRAMESHIFT (a "
-                             "reading-frame shift lasting 30 or more bases). "
-                             "Premature stops still flag. Off by default.")
-    parser.add_argument("--genetic-code", type=positive_int, default=11, help="NCBI genetic code id for translation and the stop scan (default: 11, bacterial and plant plastid). The shipped Candida auris ERG11 marker is a CTG-clade yeast and needs 12; TGA is Trp in code 4 and the mitochondrial codes.")
-    parser.add_argument("--non-coding", action="store_true", help="Treat the reference as non-coding: no stop scan, no frame rule, and haplotypes are classed NonCoding_*. A length that is not a multiple of 3 already implies this; pass it for a non-coding target whose length happens to be one, which is one target in three.")
-    parser.add_argument("--allow-mixed", action="store_true",
-                        help="Let accessions whose own HSPs disagree about a base into the clean tiers instead of FLAGGED_MIXED_HSPS. Logan leaves an unpopped SNP bubble as two contigs, both of which align; the tiler picks the one each position lies deeper inside and records the disagreement, because which allele the sample carries is not something it can know. Off by default.")
-    parser.add_argument("--min-conflict-hsp-bp", type=non_negative_int,
-                        default=CONFLICT_MIN_HSP_BP,
-                        help="Record a conflict only when at least one of the two disagreeing "
-                             "HSPs spans this many reference bases "
-                             f"(default: {CONFLICT_MIN_HSP_BP}; capped at a tenth of the "
-                             "reference, so a reference under 1 kb uses less). A conserved "
-                             "gene's termini match short fragments throughout a Logan assembly, "
-                             "and two such fragments disagreeing say nothing about the sample's "
-                             "allele. A short Logan bubble branch is still heard, because the "
-                             "contig spanning the gene is the other voter. 0 lets every pair "
-                             "count, which is the pre-0.2.0 behaviour. This changes only which "
-                             "disagreements are reported, never which base is tiled.")
-    parser.add_argument("--require-full-length", action="store_true",
-                        help="Require 100%% reference coverage (every position tiled) for the "
-                             "clean full-length tier, instead of the --min-cov threshold. "
-                             "Off by default.")
-    parser.add_argument("--max-records", type=positive_int, default=None,
-                        help="Stop after processing N input rows. Useful for a quick preview "
-                             "on a large tabular stream.")
-    parser.add_argument("--samples-per-haplotype", type=positive_int, default=10,
-                        dest="samples_per_haplotype",
-                        help="Maximum representative accessions listed per collapsed haplotype "
-                             "in <prefix>.clean.haplotypes.tsv (default: 10). Does not affect "
-                             "the .accessions.fasta outputs.")
-    out = parser.add_mutually_exclusive_group()
-    out.add_argument("-o", "--out-prefix", dest="out_prefix", type=str, default=None,
-                     help="Output prefix: all tiler outputs land at <prefix>.*. An existing "
-                          "directory, or a path ending in '/', is taken as --out-dir "
-                          "(default: msa/<ref_name>).")
-    # `--out-dir` was once a third spelling of --out-prefix, so a directory that did not
-    # exist yet became a prefix: `--out-dir out/new` wrote out/new.clean.msa.fasta and the rest.
-    out.add_argument("--out-dir", dest="out_dir", type=str, default=None,
-                     help="Output directory, created if needed: outputs land at "
-                          "<dir>/<ref_name>.*.")
-    parser.add_argument("--cohort-ledger", action="store_true",
-                        help="Also write <prefix>.cohort_ledger.tsv, one row per evaluated "
-                             "accession. It is a tabular rendering of the summary's "
-                             "records[], which carries the same rows, so it is off "
-                             "by default; pass this for Galaxy or a spreadsheet.")
-    parser.add_argument("--no-a2m", action="store_true",
-                        help="Skip writing the .a2m formatted MSA files "
-                             "(<prefix>.clean.a2m and the .a2m compat alias).")
-    parser.add_argument("--allow-empty", action="store_true",
-                        help="Exit 0 even if the clean cohort is empty. Off by default: "
-                             "an empty cohort exits non-zero so a wrapping workflow does "
-                             "not mistake a whole-target miss for a good run. Mirrors "
-                             "`disassembler walk --allow-empty`.")
+    g = parser.add_argument_group("input")
+    outputs.add_ref_flag(g, "-q", "--query",
+                         help=f"{shared['--ref']}. Only the first record is read")
+    outputs.add_input_flag(g, "-f", "--file", required=False, default=None,
+                           help="LexicMap table (lexicmap search --all), plain or gzipped, "
+                                "raw or filtered by stratify; '-' reads stdin")
+    g.add_argument("-d", "--dataset", type=str, default=None, metavar="<ID>",
+                   help="Galaxy dataset to stream the table from, instead of --input")
+    g.add_argument("--max-records", type=positive_int, default=None, metavar="<N>",
+                   help="Stop after this many table rows, for a preview of a large table")
+
+    g = parser.add_argument_group("output")
+    outputs.add_output_flag(g, help=shared["--output"])
+    outputs.add_no_summary(g)
+    outputs.add_allow_empty(g, "the alignment")
+    g = parser.add_argument_group(description=helptext.ON_REQUEST)
+    outputs.add_optional_output(g, "--per-accession", OPTIONAL["per_accession"],
+                                help=shared["--per-accession"])
+    g.add_argument("--include-partials", action="store_true",
+                   help="Add the clean partial tier (--min-cov-partial up to --min-cov) to "
+                        "--per-accession. The collapsed alignment stays full-length only")
+    outputs.add_optional_output(g, "--catalogue", OPTIONAL["catalogue"],
+                                help="One line per haplotype: count, frequency, nucleotide "
+                                     "and amino-acid changes, class and sample accessions")
+    g.add_argument("--samples-per-haplotype", type=positive_int, default=10,
+                   dest="samples_per_haplotype", metavar="<N>",
+                   help="Most accessions listed per haplotype in --catalogue "
+                        "[default: %(default)s]")
+    outputs.add_optional_output(g, "--accession-table", OPTIONAL["accession_table"],
+                                help=f"{shared['--accession-table']}: coverage, identity, "
+                                     f"status and tier, stops, indels, conflict sites and "
+                                     f"haplotype")
+    outputs.add_optional_output(g, "--flagged", OPTIONAL["flagged"], help=shared["--flagged"])
+    outputs.add_optional_output(g, "--a2m", OPTIONAL["a2m"],
+                                help="The alignment as nucleotide A2M")
+
+    g = parser.add_argument_group("tiling")
+    g.add_argument("--min-cov", type=fraction, default=0.80, metavar="<F>",
+                   help="Fraction of the reference an accession must cover to be a "
+                        "full-length row [default: 0.80]")
+    g.add_argument("--min-cov-partial", type=fraction, default=0.50, metavar="<F>",
+                   help="Fraction of the reference an accession must cover for the partial "
+                        "tier; at most --min-cov [default: 0.50]")
+    g.add_argument("--require-full-length", action="store_true",
+                   help="Require every reference position to be covered for a full-length "
+                        "row, instead of --min-cov")
+    g.add_argument("--min-pident", type=percentage, default=60.0, metavar="<P>",
+                   help="Drop HSPs below this percent identity before tiling "
+                        "[default: 60.0]")
+    g.add_argument("--allow-mixed", action="store_true",
+                   help="Keep an accession whose own HSPs disagree about a base, instead of "
+                        "flagging it")
+    g.add_argument("--min-conflict-hsp-bp", type=non_negative_int,
+                   default=CONFLICT_MIN_HSP_BP, metavar="<N>",
+                   help="Count a disagreement only when one of the two HSPs spans this many "
+                        "reference bases, capped at a tenth of the reference; 0 counts "
+                        "every pair [default: %(default)s]")
+
+    g = parser.add_argument_group("alignment and clean rules")
+    g.add_argument("--genetic-code", type=positive_int, default=11, metavar="<N>",
+                   help=shared["--genetic-code"])
+    g.add_argument("--non-coding", action="store_true", help=shared["--non-coding"])
+    g.add_argument("--max-internal-stops", type=non_negative_int, default=0, metavar="<N>",
+                   help=shared["--max-internal-stops"])
+    g.add_argument("--allow-frameshifts", action="store_true",
+                   help=shared["--allow-frameshifts"])
+
+    g = parser.add_argument_group("galaxy")
+    g.add_argument("--base-url", type=str, default="https://usegalaxy.org", metavar="<URL>",
+                   help="Galaxy server for --dataset [default: %(default)s]")
+    g.add_argument("--api-key", type=str, default=None, metavar="<KEY>",
+                   help="Galaxy API key [default: --api-key-file, then $GALAXY_API_KEY]")
+    g.add_argument("--api-key-file", type=str, default=None, metavar="<FILE>",
+                   help="File holding the Galaxy API key")
     parser.set_defaults(func=run)
 
 
-EX_TEMPFAIL = 75  # sysexits.h: temporary failure, try again later
+EX_TEMPFAIL = outputs.EX_TEMPFAIL
 
 
-def _write_failed_summary(out_prefix: str, args, started: float, error: str) -> None:
-    """A summary even when the run failed (`docs/summaries.md` rule 4).
-
-    Until 0.2.0 an input problem raised past the writer, so the only signal was the file's
-    absence: a caller could not tell a crash from a run that had not started, and nothing on
-    disk said what had failed. The blocks it can still fill are filled.
-    """
+def _write_failed_summary(paths: dict, args, started: float, error: str) -> None:
+    """A summary even when the run failed (`docs/summaries.md` rule 4)."""
     if args.dataset:
         src_kind, src_id = "galaxy", str(args.dataset)
-    elif args.file and args.file != "-":
-        src_kind, src_id = "file", str(args.file)
+    elif args.input and args.input != "-":
+        src_kind, src_id = "file", str(args.input)
     else:
         src_kind, src_id = "stdin", "-"
-    # The same prefix the successful run would have used. Reading the reference may itself
-    # be what failed, in which case there is no record name to build it from.
-    try:
-        out_prefix = resolve_out_prefix(
-            out_prefix, output_stem(load_reference(args.ref)[0], args.ref))
-    except (OSError, ValueError, IndexError):
-        out_prefix = resolve_out_prefix(out_prefix, "tiler")
     # Nothing half-written outlives a failed run.
-    StagedOutputs.clear(out_prefix)
-    summary_io.discard_records(out_prefix)
+    for path in paths.values():
+        if path is not None:
+            Path(f"{path}.part").unlink(missing_ok=True)
     try:
         summary_io.write(
-            f"{out_prefix}.summary.json",
+            paths["summary"],
             tool=summary_io.tool("tiler", __version__),
             inputs={"references": None, "source": summary_io.source(src_kind, src_id, 0)},
             settings={
@@ -2199,7 +2085,7 @@ def _write_failed_summary(out_prefix: str, args, started: float, error: str) -> 
                 "min_coverage_partial": args.min_cov_partial,
                 "min_pident": args.min_pident,
                 "max_internal_stops": args.max_internal_stops,
-                "allow_frameshifts": args.allow_frameshift_alts,
+                "allow_frameshifts": args.allow_frameshifts,
                 "allow_mixed": args.allow_mixed,
                 "min_conflict_hsp_bp": args.min_conflict_hsp_bp,
                 "genetic_code": args.genetic_code,
@@ -2207,55 +2093,46 @@ def _write_failed_summary(out_prefix: str, args, started: float, error: str) -> 
                 "require_full_length": args.require_full_length,
                 "max_records": args.max_records,
                 "samples_per_haplotype": args.samples_per_haplotype,
+                "include_partials": args.include_partials,
             },
             run=summary_io.run_block("failed", started, time.time() - started, 0, 0,
                                      error=error),
             discards={"rows": {}, "accessions": {}},
-            records=[],
         )
     except OSError:
-        # The output directory itself may be the thing that failed. The caller already
-        # printed the real error; losing the summary too must not change the exit code.
+        # The output directory may be what failed; the real error is already printed.
         pass
 
 
-def validate_args(args, prog: str = "tile"):
-    """The argument checks both front ends make. `None` when they pass, else an exit code.
-
-    `from-lexicmap` had its own copy, which had already drifted in wording, and a
-    check added to one did not reach the other. It still has to run before `--out-dir` is
-    created, so it stays a plain function rather than something the stage runner calls.
-    """
-    if not args.dataset and not args.file:
-        print(f"{prog}: must specify either -d/--dataset <GALAXY_ID> or -f/-i/--file <PATH> "
-              f"(or '-' for stdin).", file=sys.stderr)
-        return 2
+def validate_args(args):
+    """The argument checks, before anything is opened. `None` when they pass, else an exit
+    code."""
+    if bool(args.dataset) == bool(args.input):
+        return helptext.fail("tile", "give exactly one of -i/--input and -d/--dataset", 2)
 
     # --require-full-length replaces --min-cov as the tier 1 gate, so a run with
     # `--require-full-length --min-cov-partial 0.9` is well formed and used to be refused
     # with a reason that was not true of it.
     gate = 1.0 if args.require_full_length else args.min_cov
     if args.min_cov_partial > gate:
-        print(f"{prog}: --min-cov-partial ({args.min_cov_partial}) must be <= the clean "
-              f"full-length gate ({gate}, from "
-              f"{'--require-full-length' if args.require_full_length else '--min-cov'}); "
-              f"otherwise the partial tier is empty by construction.", file=sys.stderr)
-        return 2
+        return helptext.fail(
+            "tile", f"--min-cov-partial ({args.min_cov_partial}) must be <= the clean "
+                    f"full-length gate ({gate}, from "
+                    f"{'--require-full-length' if args.require_full_length else '--min-cov'}); "
+                    f"otherwise the partial tier is empty by construction", 2)
 
     # Fail on a genetic code that does not exist before anything is opened.
     try:
         codon_table_for(args.genetic_code)
     except ValueError as e:
-        print(f"{prog}: {e}", file=sys.stderr)
-        return 2
+        return helptext.fail("tile", e, 2)
 
     # Galaxy API key file: only validate when streaming from a dataset and the file is the
     # key that will be used (only --api-key wins over it, as in get_galaxy_api_key).
     if args.dataset and not args.api_key:
         key_err = validate_api_key_file(args.api_key_file)
         if key_err:
-            print(f"{prog}: {key_err}", file=sys.stderr)
-            return 1
+            return helptext.fail("tile", key_err)
     return None
 
 
@@ -2263,14 +2140,22 @@ def run(args) -> int:
     bad = validate_args(args)
     if bad is not None:
         return bad
+    try:
+        paths = outputs.resolve(args.output, {k: getattr(args, k) for k in OPTIONAL},
+                                OPTIONAL, inputs=[args.ref, args.input],
+                                summary=not args.no_summary)
+    except outputs.UsageError as e:
+        return outputs.usage_error("tile", e)
+    if args.include_partials and not paths["per_accession"]:
+        return helptext.fail("tile", "--include-partials widens --per-accession, which was "
+                                     "not asked for", 2)
 
-    out_prefix = (os.path.join(args.out_dir, "") if args.out_dir else args.out_prefix)
     started = time.time()
     try:
         summary = stream_lexicmap_to_msa(
             ref_path=args.ref,
             dataset_id=args.dataset,
-            file_path=args.file,
+            file_path=args.input,
             base_url=args.base_url,
             api_key=args.api_key,
             api_key_file=args.api_key_file,
@@ -2278,7 +2163,7 @@ def run(args) -> int:
             min_coverage_partial=args.min_cov_partial,
             min_pident=args.min_pident,
             max_internal_stops=args.max_internal_stops,
-            allow_frameshifts=args.allow_frameshift_alts,
+            allow_frameshifts=args.allow_frameshifts,
             allow_mixed=args.allow_mixed,
             min_conflict_hsp_bp=args.min_conflict_hsp_bp,
             genetic_code=args.genetic_code,
@@ -2286,36 +2171,27 @@ def run(args) -> int:
             full_length_only=args.require_full_length,
             max_records=args.max_records,
             sample_cap=args.samples_per_haplotype,
-            out_prefix=out_prefix,
-            write_a2m=not args.no_a2m,
-            write_ledger=args.cohort_ledger,
+            paths=paths,
+            include_partials=args.include_partials,
+            allow_empty=args.allow_empty,
         )
     except DatasetNotReady as e:
         # Deliberately no summary here. EX_TEMPFAIL says the input is not ready yet and the
         # caller should retry; no run was attempted, so there is nothing to summarise, and
         # creating the output directory would make an unstarted run look like a failed one.
-        # This is the one exception to rule 4 in docs/summaries.md.
-        print(f"tile: {e}", file=sys.stderr)
-        return EX_TEMPFAIL
+        # One of the exceptions to rule 4 in docs/summaries.md.
+        return helptext.fail("tile", e, EX_TEMPFAIL)
     # Input problems (a missing or empty file, a bad table, an unreadable Galaxy dataset, a
     # missing API key) end in one line naming the cause, not a traceback.
     # A cut chunked body raises http.client.IncompleteRead and a cut gzip body raises
     # EOFError. Both were leaving as tracebacks. An HTTPException carries its detail in
     # `repr`, not `str`, so an IncompleteRead would otherwise print as an empty message.
     except (ValueError, OSError, RuntimeError, EOFError, http.client.HTTPException) as e:
-        detail = repr(e) if isinstance(e, http.client.HTTPException) else str(e)
-        print(f"tile: {detail}", file=sys.stderr)
-        _write_failed_summary(out_prefix, args, started, detail)
+        detail = repr(e) if isinstance(e, http.client.HTTPException) else helptext.describe(e)
+        helptext.fail("tile", detail)
+        _write_failed_summary(paths, args, started, detail)
         return 1
 
-    # Empty-cohort hard-fail: a wrapping workflow should treat "no clean accessions
-    # streamed" as failure, not as a good run with an empty output. Mirrors the
-    # walker's --allow-empty escape hatch.
-    if isinstance(summary, dict) and summary.get("run", {}).get("status") != "failed":
-        n_clean = int(summary.get("cohort", {}).get("combined_clean_cohort", 0))
-        if n_clean == 0 and not args.allow_empty:
-            print(f"tile: clean cohort is empty (0 full-length + 0 partial). "
-                  f"Exiting non-zero. Pass --allow-empty to accept this as a good "
-                  f"run.", file=sys.stderr)
-            return 1
-    return 0
+    return outputs.empty_verdict(
+        "tile", int(summary["cohort"]["clean_full_length"]), args.allow_empty,
+        "the alignment (no clean full-length accession)")

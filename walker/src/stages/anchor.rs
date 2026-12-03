@@ -158,11 +158,11 @@ pub fn index_query_set(cfg: &Config, queries: &[Query]) -> Result<QueryIndex> {
         )));
     }
     if queries.is_empty() {
-        return Err(Error::Usage("no queries in anchor pool".into()));
+        return Err(Error::Input("no queries in anchor pool".into()));
     }
     for q in queries {
         if q.seq.len() < k {
-            return Err(Error::Usage(format!(
+            return Err(Error::Input(format!(
                 "query {:?} is {} bp, shorter than k={k}",
                 q.name,
                 q.seq.len()
@@ -229,7 +229,7 @@ pub fn index_query_set(cfg: &Config, queries: &[Query]) -> Result<QueryIndex> {
 
     if idx.n_kmers == 0 {
         let names: Vec<&str> = queries.iter().map(|q| q.name.as_str()).collect();
-        return Err(Error::Usage(format!(
+        return Err(Error::Input(format!(
             "anchor pool {names:?} yielded no usable {k}-mers"
         )));
     }
@@ -279,7 +279,7 @@ impl<'a> Scanner<'a> {
     pub fn new(cfg: &Config, index: &'a QueryIndex) -> Result<Self> {
         let k = cfg.k;
         if k != index.k {
-            return Err(Error::Usage(format!(
+            return Err(Error::Input(format!(
                 "config k={k} disagrees with the query index k={}",
                 index.k
             )));

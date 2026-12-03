@@ -322,7 +322,7 @@ pub fn stitch(
         return Ok(None);
     }
     if query.seq.is_empty() {
-        return Err(Error::Usage("query has no sequence".into()));
+        return Err(Error::Input("query has no sequence".into()));
     }
 
     let k_overlap = cfg.graph_k.saturating_sub(1);

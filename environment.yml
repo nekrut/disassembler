@@ -1,8 +1,8 @@
-# Toolchain for the walker's external binaries and the downstream codon MSA / tree step.
+# Toolchain for the walker's external binaries.
 # Rust itself is not here: install it via rustup (https://rustup.rs) and build walker/ with cargo.
 # For a packaged install instead, see docs/packaging.md
-# (conda install -c conda-forge -c bioconda disassembler). Keep conda-forge first: -c prepends,
-# and a bioconda-first solve takes MAFFT 7.525, which has the --addfragments bug.
+# (conda install -c conda-forge -c bioconda disassembler). Keep conda-forge first, as bioconda
+# asks.
 #
 # linux-64 only (see docs/packaging.md, "Platforms").
 #
@@ -21,9 +21,6 @@ dependencies:
   # 1.0.17b holds libzlib below 1.3, which is what caps python, blast and zstd below.
   # See docs/notes/graphaligner_end_clipping.md section 10.
   - graphaligner=1.0.17b
-  # Codon MSA + phylogeny (`disassembler msa`).
-  - mafft=7.526
-  - fasttree=2.2.0
   # BLAST: the Rust walker does not use it (in-memory k-mer anchoring replaced it). Kept for
   # the manual contig-vs-unitig comparison written up in docs/notes/contigs_vs_unitigs.md.
   - blast=2.16.0
@@ -31,7 +28,6 @@ dependencies:
   - python=3.12
   # The package's runtime imports (pyproject.toml `[project] dependencies`).
   - biopython
-  - requests
   # ...and the benchmark scripts only (pyproject.toml's `bench` extra). The `zstd` pin above is
   # the CLI tool and stays; the `zstandard` Python binding was never imported and is gone.
   - numpy

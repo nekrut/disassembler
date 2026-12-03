@@ -84,35 +84,6 @@ jobs:
       - name: Sieve binary concordance
         run: bash tests/test_sieve.sh
 
-  real-tools:
-    name: msa against real mafft and fasttree
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install MAFFT and FastTree
-        uses: mamba-org/setup-micromamba@v3
-        with:
-          environment-name: tools
-          create-args: >-
-            -c conda-forge -c bioconda python=3.12 pip mafft=7.526 fasttree=2.2.0
-      - name: Install disassembler (editable)
-        shell: bash -el {0}
-        run: pip install -e .
-      # test_msa.py stubs both tools out, which is what makes its gate checks deterministic
-      # but also means no job ever runs the real MAFFT command line. This one does. It skips
-      # itself when the tools are missing, and a skip here would be a green job that checked
-      # nothing, so a skip fails the step.
-      - name: Real-tool MSA test
-        shell: bash -el {0}
-        run: |
-          set -o pipefail
-          python -m unittest discover -s tests -t tests -p 'test_msa_real_tools.py' -v \
-            2>&1 | tee "$RUNNER_TEMP/real_tools.log"
-          if grep -q "skipped" "$RUNNER_TEMP/real_tools.log"; then
-            echo "the real-tool MSA test skipped itself; mafft/fasttree were not found" >&2
-            exit 1
-          fi
-
   # The gate that exercises real reconstructions (bench/check_golden.sh and the 17
   # `#[ignore]` data-backed walker tests) is NOT here: it needs GraphAligner and network
   # access to the Logan S3 bucket, and it needs a `paths` filter, which applies to a whole

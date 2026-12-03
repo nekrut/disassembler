@@ -7,7 +7,11 @@
 //!   types.rs       what moves between stages              <- read this for the shapes
 //!   error.rs       error type
 //!   io/input.rs    accession list, reference CDS          <- INTO the pipeline
-//!   io/output.rs   fasta, vcf, snv table, bubbles, summary <- OUT of the pipeline
+//!   io/output.rs   summary, vcf, snv table, alts, bubbles  <- OUT of the pipeline
+//!   io/msa.rs      the alignment: collapsed, per accession, flagged
+//!   io/table.rs    the accession table
+//!   grid/          a primary onto the reference grid (affine alignment, amino-acid mode)
+//!   clean/         the frame rule and the stop rule, shared with the tiler
 //!   stages/stream.rs    S3 + zstd
 //!   stages/parse.rs     BCALM2 headers -> CSR
 //!   stages/anchor.rs    canonical k-mers (replaces BLAST)
@@ -15,7 +19,8 @@
 //!   stages/align.rs     GraphAligner wrapper (external C++ binary)
 //!   stages/stitch.rs    path -> sequence
 //!   stages/variants.rs  prefer-majority + intra-host alt recovery
-//!   stages/phase.rs     forks -> bubbles.json
+//!   stages/phase.rs     forks -> bubbles
+//!   stages/place.rs     primary -> grid row, verdict, SNV sites
 //! ```
 //!
 //! Concordance gate: `bench/check_golden.sh`.
@@ -31,8 +36,10 @@
     clippy::type_complexity
 )]
 
+mod clean;
 mod config;
 mod error;
+mod grid;
 mod io;
 mod pipeline;
 mod scratch;
@@ -44,197 +51,403 @@ use config::{Config, PrimaryMetric};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// The help. `{prog}` is the name the walker was run under; see `prog`. The layout is the
+/// suite's (src/disassembler/helptext.py), and tests/test_help.py checks this text against it.
 const USAGE: &str = "\
-logan-walker
+{prog}
+
+Reconstruct a gene from Logan unitigs for each accession, and write the reconstructions as one
+alignment on a reference's coordinates.
 
 USAGE:
-    logan-walker [OPTIONS]
+    {prog} --ref <FASTA> (--input <FILE> | -a <ACC>) -o <FILE> [OPTIONS]
 
 INPUT:
-    -a, --accession <ACC>         Single SRA accession
-    -l, --accession-list <FILE>   File with a list of SRA accessions
-    -q, --query <FASTA>           Reference CDS FASTA. Repeatable, and each file may hold
-                                  multiple records; two or more references switches on
-                                  multi-anchor mode (union anchor pool, primary is the
-                                  reference whose alignment gives the best cov/pident).
-                                  References must be strains of ONE gene: one primary is kept
-                                  per accession, so a pool of different genes reports only the
-                                  winner. The walker warns when the pool splits into groups
+    -r, --ref <FASTA>             Reference CDS (FASTA). Repeatable, and a file may hold
+                                  several records: with two or more, each accession is
+                                  reconstructed against the reference that fits it best. They
+                                  must be strains of one gene
+    -i, --input <FILE>            SRA accessions to walk, one per line
+    -a, --accession <ACC>         One SRA accession, instead of --input
+        --grid-ref <ID>           The reference whose coordinates the alignment uses, and that
+                                  the clean rules read [default: the first reference record]
 
 OUTPUT:
-    -o, --out-dir <DIR>           Working directory
-    -f, --out-fasta <FILE>        Reconstructed haplotypes FASTA
+    -o, --output <FILE>           The alignment (FASTA): the reference row, then each distinct
+                                  clean row with the number of accessions carrying it. A
+                                  summary is written beside it as <-o stem>.summary.json
+        --no-summary              Do not write the summary
+        --allow-empty             Exit 0 when the alignment is empty. Errors are never forgiven
+
+  Each of the following is written only when asked for. Give the flag alone to write to the
+  name shown, derived from -o by replacing its final extension, or give it a path
+  (--flag <FILE> or --flag=<FILE>).
+
+        --per-accession [<FILE>]  The alignment before collapsing: the reference row, then one
+                                  row per clean accession [<-o stem>.accessions.fasta]
+        --accession-table [<FILE>]
+                                  One line per accession, whatever became of it: outcome,
+                                  coverage, identity, depth, clean verdict, indels, haplotype,
+                                  and the size, sha256 and ETag of its Logan object
+                                  [<-o stem>.accessions.tsv]
+        --flagged [<FILE>]        The rows the clean rules kept out of the alignment, each
+                                  labelled with why [<-o stem>.flagged.fasta]
+        --reconstructed [<FILE>]  The haplotypes as reconstructed, insertions included and not
+                                  on the grid [<-o stem>.reconstructed.fasta]
+        --alts [<FILE>]           Alternative alleles at two-allele sites, with their
+                                  frequencies [<-o stem>.alts.fasta]
+        --bubbles [<FILE>]        Every bubble with its branches, as JSON. The largest output
+                                  [<-o stem>.bubbles.json]
+        --snv-table [<FILE>]      Every intra-host SNV: a row per accession, site and allele,
+                                  on the grid reference's coordinates [<-o stem>.snvs.tsv]
+        --vcf-dir <DIR>           One VCF per accession with intra-host SNVs, as
+                                  <DIR>/<ACC>.vcf, on the grid reference's coordinates
+
+ALIGNMENT AND CLEAN RULES:
+        --align-aa                Place gaps by aligning translations, so every gap is whole
+                                  codons. A primary that cannot be read in one frame keeps its
+                                  nucleotide alignment. Needs a coding grid reference
+        --genetic-code <N>        NCBI genetic code of the reference, for translation and the
+                                  stop rule [default: 11]
+        --non-coding              The reference is not a CDS: no frame rule and no stop rule. A
+                                  length that is not a multiple of 3 implies it
+        --max-internal-stops <N>  Premature stops a row may carry and still be in the alignment
+                                  [default: 0]
+        --allow-frameshifts       Keep a row whose reading frame stays shifted for 30 bases or
+                                  more, instead of flagging it
 
 TUNING:
-    -k, --k <N>                   Anchor k-mer size, 1..=32 [default: 21]
+    -k, --k <N>                   Anchor k-mer size, 1 to 32 [default: 21]
         --hops <N>                Hop radius for subgraph expansion [default: 5]
-        --min-abund <F>           Minimum ka:f for a variant [default: 5.0]. The allele
-                                  floor only: it does not move the prune floor, which is
-                                  --prune-min-abund
-        --min-vaf <F>             Minimum VAF for an alternative branch [default: 0.10]
-        --min-abund-frac <F>      Raise the variant floor to this fraction of gene depth,
-                                  median ka:f on the walked path [default: 0.0 = off]
-        --min-cov <F>             Minimum fraction of the reference the alignment must span
-                                  [default: 0.85]. The reference span, not the length of what
-                                  was walked: an indel in the sample moves those apart, and
-                                  the summary reports both as ref_cov and cov
-        --primary-metric <M>      Multi-anchor primary selection: matched | cov | pident |
-                                  cov_x_pident [default: matched, the fraction of the
-                                  reference's bases matched]. Ignored in single-anchor mode
-        --primary-tie-eps <F>     Treat references scoring within this of the best as tied and
-                                  give the primary to the deepest route [default: 0.002]. On a
-                                  mixed sample two strains can each match a panel record
-                                  exactly, and without this the one listed first in the panel
-                                  wins, so a 5% strain can be published as the primary. 0
-                                  restores the pre-0.2.0 panel-order behaviour
-        --min-shared-kmers <N>    Anchor threshold, validated 1..=5 [default: 3]
-        --max-size-mb <N>         Maximum compressed SRA size in MB [default: 4096, which
-                                  refuses 0.16% of Logan accessions; 1024 refused 2.26%]. Costs
-                                  disk, not memory: see the disk bound printed at startup
-        --spool-dir <DIR>         Where adjacency spills once it outgrows 4 MiB. Defaults to
-                                  --unitigs-cache, else the system temp directory. Not
-                                  --scratch-dir, which is /dev/shm by default: spilling into a
-                                  tmpfs is not a saving. An accession whose spool will not fit
-                                  the free space here is skipped as too_large, from its real
-                                  size rather than from --max-size-mb; the startup lines print
-                                  what the run can need
-        --max-subgraph-nodes <N>  Refuse an accession whose anchor neighbourhood exceeds N
-                                  unitigs, as subgraph_too_large [default: 1000000; 0 = off].
-                                  Everything after extraction is proportional to the
-                                  neighbourhood, so this and not --max-size-mb is what bounds
-                                  memory once the gene is found
+        --min-abund <F>           Minimum abundance (ka:f) for a variant allele [default: 5.0]
+        --min-vaf <F>             Minimum frequency for an alternative allele [default: 0.10]
+        --min-abund-frac <F>      Raise the variant floor to this fraction of the gene's depth
+                                  [default: 0.0, off]
+        --min-cov <F>             Fraction of the reference a reconstruction must span
+                                  [default: 0.85]
+        --primary-metric <M>      With several references, how the best is chosen: matched,
+                                  cov, pident or cov_x_pident [default: matched]
+        --primary-tie-eps <F>     With several references, treat scores within this of the best
+                                  as tied and give the primary to the deepest route; at 0 the
+                                  first listed wins a tie [default: 0.002]
+        --min-shared-kmers <N>    Anchor threshold: k-mers a unitig must share with a
+                                  reference, 1 to 5 [default: 3]
+        --max-size-mb <N>         Skip an accession whose compressed unitigs exceed this many
+                                  MB [default: 4096]
+        --spool-dir <DIR>         Where graph adjacency spills once it outgrows memory
+                                  [default: --unitigs-cache, else the system temp directory]
+        --max-subgraph-nodes <N>  Skip an accession whose anchor neighbourhood exceeds this
+                                  many unitigs; 0 disables it [default: 1000000]
         --prune-frac <F>          Drop unitigs below this fraction of the gene's depth and
-                                  realign, removing the aligner's reference bias. The
-                                  realignment is kept only if it spans as much of the
-                                  reference, give or take a terminal codon. 0.0 disables it
-                                  [default: 0.01]
-        --prune-min-abund <F>     Floor under --prune-frac: a unitig at or above this ka:f
-                                  survives the prune whatever the fraction works out to
-                                  [default: 5.0]. On a gene shallower than
-                                  prune-min-abund / prune-frac this is the whole rule
-        --alt-max-detour <N>      Unitigs an alternative allele may traverse before it must
-                                  rejoin the main route [default: 100]
-    -t, --threads <N>             Threads per GraphAligner invocation, at least 1 [default: 1;
-                                  above 1 is not reproducible, see Config]
-        --graphaligner <PATH>     GraphAligner executable [default: GraphAligner on PATH].
-                                  Checked once at startup; results are validated against
-                                  1.0.17b
+                                  realign; 0 disables it [default: 0.01]
+        --prune-min-abund <F>     A unitig at or above this abundance survives the prune
+                                  whatever --prune-frac works out to [default: 5.0]
+        --alt-max-detour <N>      Unitigs an alternative allele may traverse before it rejoins
+                                  the main route [default: 100]
+    -t, --threads <N>             Threads per GraphAligner call; above 1 the output is not
+                                  reproducible [default: 1]
+        --graphaligner <PATH>     The GraphAligner executable [default: GraphAligner on PATH]
         --graphaligner-timeout <SECS>
-                                  Kill a single GraphAligner call after this many seconds and
-                                  fail that accession only, instead of letting it hold its
-                                  worker until the job's wall-time kill discards the whole
-                                  shard [default: 3600; 0 waits forever]
-    -w, --workers <N>             Compute workers, at least 1 [default: 8]
-        --fetch-workers <N>       Fetch workers, at least 1 [default: 8]
-        --fetch-attempts <N>      Failed attempts per accession before it is given up, at
-                                  least 1 [default: 6]. 408, 429, 5xx and transport errors
-                                  are retried with a jittered exponential backoff, honouring
-                                  Retry-After; an attempt that transferred real data before
-                                  the connection dropped resumes and does not count
-        --fetch-timeout <SECS>    Budget for one fetch attempt, including connect and body
-                                  [default: 300]. An interrupted transfer resumes, so this
-                                  bounds how long a stalled connection goes unnoticed, not
-                                  how long an accession may take
+                                  Seconds a GraphAligner call may take before its accession
+                                  fails; 0 waits forever [default: 3600]
+    -w, --workers <N>             Compute workers [default: 8]
+        --fetch-workers <N>       Fetch workers [default: 8]
+        --fetch-attempts <N>      Attempts per accession before it is given up; one that
+                                  transferred data resumes and does not count [default: 6]
+        --fetch-timeout <SECS>    Seconds one fetch attempt may take [default: 300]
 
 INTRA-HOST VARIANTS:
         --no-prefer-majority      Leave the primary on the reference-matching allele at
                                   two-allele sites, instead of the more abundant one
-        --no-emit-alts            Do not write alt_haplotypes.fasta
-        --emit-vcf                Also write <out-dir>/<acc>.vcf: intra-host SNPs with their
-                                  ka:f frequency, in the coordinates of the reference the
-                                  primary was reconstructed against [default: off]
-        --emit-snv-table          Also write <out-dir>/snvs.tsv: one long table of every
-                                  intra-host SNP across the run, one row per (accession, site,
-                                  allele). The cohort output that scales; load into DuckDB
-                                  [default: off]
-        --summary-seqs            Also write each haplotype's literal sequence into the
-                                  summary, as 0.1.x did. Off by default: the summary carries
-                                  seq_sha256 and length, and the sequence itself is already in
-                                  reconstructed.fasta [default: off]
-        --rescue-minority         Also move the route off a branch the aligner walked that is
-                                  itself a minority of its fork, onto an outright majority.
-                                  OFF by default: on a 5,000-accession walker20k slice the
-                                  correction loop did not converge with it on (97,068
-                                  corrections against 470, 7.8 per net substitution). The
-                                  sites are reported either way [default: off]
-        --max-alts <N>            Most alternative alleles to emit per accession. Credible
-                                  alleles beyond it are counted and warned about, not dropped
-                                  silently, and the omitted ones are the 3' sites
-                                  [default: 32]
-        --no-indel-alts           Substitution alleles only; refuse any that change length
+        --rescue-minority         Also move the primary off a minority branch the aligner
+                                  walked, onto the majority of its fork [default: off]
+        --max-alts <N>            Most alternative alleles kept per accession; any beyond it
+                                  are counted and warned about [default: 32]
+        --no-indel-alts           Substitution alleles only: refuse any that change length
         --allow-frameshift-alts   Also accept indel alleles whose length change is not a
-                                  multiple of 3. These reframe the CDS; off by default
-        --max-alt-indel <N>       Largest length change still treated as an indel allele
-                                  rather than a rerouting [default: 30]
-
-        --allow-empty             Exit 0 when no accession reconstructed because nothing was
-                                  found: no Logan data, over --max-size-mb, no anchors or no
-                                  path. Errors are never forgiven: one erroring accession
-                                  fails the run (exit 4) even when others reconstructed, and
-                                  they are listed in <query stem>.skipped.tsv. Without this
-                                  flag, a run that reconstructs nothing exits non-zero too, so
-                                  a wrapper cannot mistake an empty shard for a good one
+                                  multiple of 3. The primary is governed by --allow-frameshifts
+        --max-alt-indel <N>       Largest length change treated as an indel allele rather than
+                                  a rerouting [default: 30]
 
 SCRATCH:
-        --scratch-dir <DIR>       Where the run's private scratch directory is made; it is
-                                  removed when the run ends or is interrupted [default:
-                                  /dev/shm where it exists, else the system temp directory]
+        --scratch-dir <DIR>       Where the run's scratch directory is made; it is removed when
+                                  the run ends [default: /dev/shm where it exists, else the
+                                  system temp directory]
 
 OFFLINE / CACHE:
-        --unitigs-cache <DIR>     Read-through cache for compressed unitig payloads.
-                                  <DIR>/<ACC>.unitigs.fa.zst is used if present; otherwise
-                                  fetched from S3 and written back atomically. Byte-identical
-                                  to the S3 object
-        --offline                 Refuse the S3 fallback. A cache miss becomes a hard error
-                                  naming the missing accession. Requires --unitigs-cache
-        --revalidate              Confirm each cache hit against the bucket before using it.
-                                  Logan's objects are mutable, so a warm cache can serve
-                                  bytes the bucket has since replaced and nothing in the
-                                  output says so. Sends a conditional request against the
-                                  ETag recorded beside the cached object: unchanged costs a
-                                  round trip and no transfer, changed refreshes the entry and
-                                  says so. Requires --unitigs-cache; not with --offline
-        --fetch-only              Fetch every accession into --unitigs-cache and exit before
-                                  the compute stages. Requires --unitigs-cache; -q is not
-                                  required in this mode. Writes fetch.summary.json into
-                                  --out-dir recording each object's size, sha256, ETag and
-                                  Last-Modified, so the cache is a citable frozen input
+        --unitigs-cache <DIR>     Read-through cache of compressed unitigs:
+                                  <DIR>/<ACC>.unitigs.fa.zst is used if present, else fetched
+                                  and written there
+        --offline                 Never fetch: a cache miss is an error for that accession.
+                                  Needs --unitigs-cache
+        --revalidate              Check each cache hit against the bucket, and refresh it if
+                                  the object has changed. Needs --unitigs-cache; not with
+                                  --offline
+        --fetch-only              Fetch every accession into --unitigs-cache and stop; --ref is
+                                  not needed. -o names the summary
+                                  [default: <unitigs-cache>/fetch.summary.json]
 
     -h, --help                    Print this help
     -V, --version                 Print version
 
 EXIT STATUS:
-    0   at least one accession reconstructed, or (with --allow-empty) none did because
-        nothing was found
-    1   a usage or I/O error, or nothing reconstructed
-    3   every accession failed with an error (fetch, decode, GraphAligner): the run did
-        not work. --allow-empty never turns this into 0
+    0      success
+    1      the run failed, or its output is empty and --allow-empty was not given
+    2      the command line could not be understood
+    3      every accession failed with an error
+    4      the output was written, but at least one accession failed with an error
+    127    a required program is missing or too old
 ";
+
+/// Set by `disassembler walk`: the name to show in the help and in errors.
+const PROG_ENV: &str = "DISASSEMBLER_PROG";
+
+fn prog() -> String {
+    std::env::var(PROG_ENV).ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "logan-walker".into())
+}
+
+fn help_text(prog: &str) -> String {
+    USAGE.replace("{prog}", prog)
+}
+
+/// The usage block of the help, which a usage error is shown under.
+fn usage_block(help: &str) -> &str {
+    let from = help.find("USAGE:\n").unwrap_or(0);
+    let len = help[from..].find("\n\n").map_or(help.len() - from, |n| n + 1);
+    &help[from..from + len]
+}
+
+/// What a failed run prints, and the code it exits with.
+fn report(e: &error::Error) -> ExitCode {
+    let prog = prog();
+    if matches!(e, error::Error::Usage(_)) {
+        eprintln!("{}", usage_block(&help_text(&prog)));
+        eprintln!("{prog}: error: {e}");
+        eprintln!("Run '{prog} --help' for the options.");
+    } else {
+        eprintln!("{prog}: error: {e}");
+    }
+    ExitCode::from(e.exit_code())
+}
+
+/// Whether an on-request output was asked for, and where.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Want {
+    #[default]
+    No,
+    /// The flag alone: a name derived from `-o`.
+    Derived,
+    Named(PathBuf),
+}
+
+impl Want {
+    fn from(value: Option<String>) -> Want {
+        value.map_or(Want::Derived, |v| Want::Named(PathBuf::from(v)))
+    }
+}
+
+/// Set by `disassembler walk` when it resolved the accession list from a discovery output:
+/// what it read, one path per line, `-` for standard input.
+const ORIGIN_ENV: &str = "DISASSEMBLER_WALK_INPUT";
+
+fn origin_paths(value: &str) -> Vec<PathBuf> {
+    value.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()
+}
 
 struct Args {
     accession: Option<String>,
     accession_list: Option<PathBuf>,
-    /// One or more reference FASTAs. A single-file, single-record invocation stays on the
-    /// legacy path (byte-identical output, multi-record warning intact). Anything wider
-    /// switches the walker into multi-anchor mode.
+    /// What `accession_list` was resolved from, when the wrapper wrote it.
+    resolved_from: Vec<PathBuf>,
+    /// One or more reference FASTAs; more than one record in all is multi-anchor mode.
     query: Vec<PathBuf>,
-    out_dir: PathBuf,
-    out_fasta: PathBuf,
+    /// `-o`: the alignment, or the summary under `--fetch-only`.
+    out: Option<PathBuf>,
+    /// `--no-summary`: write no summary.
+    no_summary: bool,
+    per_accession: Want,
+    accession_table: Want,
+    flagged: Want,
+    reconstructed: Want,
+    alts: Want,
+    bubbles: Want,
+    snv_table: Want,
+    vcf_dir: Option<PathBuf>,
     /// `--scratch-dir`: where the run's private scratch directory is made (see scratch.rs).
     scratch_base: Option<PathBuf>,
-    /// Exit 0 even when nothing was reconstructed. Off by default: a shard that
-    /// reconstructs nothing is a failure a scheduler needs to see.
+    /// Exit 0 on an empty alignment. Off by default: a shard that yields nothing is a failure
+    /// a scheduler needs to see.
     allow_empty: bool,
     cfg: Config,
 }
 
-/// A finite float in `[lo, hi]`, or a usage error naming the flag.
-///
-/// These were a bare `parse()`, which accepts `inf` and `NaN`. Both then reached
-/// `summary.json` through `format!("{:?}")` as the bare tokens `inf` and `NaN`, **which no
-/// JSON parser accepts**, so the run exited 0 and left a summary that `json.load` rejects.
-/// `--min-cov NaN` also disables the coverage gate entirely, since every comparison against
-/// NaN is false, and `--min-vaf 5` was accepted although a fraction above 1 can never be met.
+/// Every path a run writes, resolved once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Outputs {
+    msa: PathBuf,
+    /// None under `--no-summary`.
+    summary: Option<PathBuf>,
+    partial: PathBuf,
+    journal: PathBuf,
+    per_accession: Option<PathBuf>,
+    accession_table: Option<PathBuf>,
+    flagged: Option<PathBuf>,
+    reconstructed: Option<PathBuf>,
+    alts: Option<PathBuf>,
+    bubbles: Option<PathBuf>,
+    snv_table: Option<PathBuf>,
+    vcf_dir: Option<PathBuf>,
+}
+
+/// `out` with its final extension replaced: `x.fasta` gives `x.<word>.<ext>` beside it.
+fn derived(out: &std::path::Path, word: &str, ext: &str) -> PathBuf {
+    let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    out.with_file_name(format!("{stem}.{word}.{ext}"))
+}
+
+/// The on-request outputs, in the order they are reported: kind, flag, derived word and
+/// extension.
+const OPTIONAL: [(&str, &str, &str, &str); 7] = [
+    ("per_accession", "--per-accession", "accessions", "fasta"),
+    ("accession_table", "--accession-table", "accessions", "tsv"),
+    ("flagged", "--flagged", "flagged", "fasta"),
+    ("reconstructed", "--reconstructed", "reconstructed", "fasta"),
+    ("alts", "--alts", "alts", "fasta"),
+    ("bubbles", "--bubbles", "bubbles", "json"),
+    ("snv_table", "--snv-table", "snvs", "tsv"),
+];
+
+fn usage<T>(msg: impl Into<String>) -> error::Result<T> {
+    Err(error::Error::Usage(msg.into()))
+}
+
+/// Refuse an output that would replace an input, or land in a directory read as input.
+fn not_an_input(args: &Args, name: &str, path: &std::path::Path) -> error::Result<()> {
+    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let target = abs(path);
+    let inputs = args.query.iter().chain(&args.accession_list).chain(&args.resolved_from);
+    for input in inputs.filter(|p| p.as_os_str() != "-") {
+        if target == abs(input) {
+            return usage(format!("{name} would overwrite the input {}", input.display()));
+        }
+        if input.is_dir() && target.starts_with(abs(input)) {
+            return usage(format!(
+                "{name} would be written into {}, which is read as input",
+                input.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How messages name the accession list when the wrapper resolved it.
+fn origin_label(from: &[PathBuf]) -> Option<String> {
+    let first = from.first()?;
+    let name = if first.as_os_str() == "-" {
+        "standard input".to_string()
+    } else {
+        first.display().to_string()
+    };
+    Some(match from.len() {
+        1 => name,
+        n => format!("{name} and {} more", n - 1),
+    })
+}
+
+fn resolve_outputs(args: &Args) -> error::Result<Outputs> {
+    let Some(out) = &args.out else {
+        return usage(
+            "-o <FILE> is required: it names the alignment, and the other outputs are named \
+             after it",
+        );
+    };
+    let raw = out.to_string_lossy();
+    if raw == "-" || raw.ends_with('/') || out.is_dir() {
+        return usage(format!(
+            "-o {raw:?} must name a file. It is the alignment itself, not a directory: the \
+             summary and any other output are written beside it"
+        ));
+    }
+    if out.extension().is_none() && !args.no_summary {
+        eprintln!(
+            "[warn] -o {raw} has no extension. It names the alignment FASTA; the summary will \
+             be {}",
+            derived(out, "summary", "json").display()
+        );
+    }
+    let pick = |want: &Want, word: &str, ext: &str| match want {
+        Want::No => None,
+        Want::Derived => Some(derived(out, word, ext)),
+        Want::Named(p) => Some(p.clone()),
+    };
+    let o = Outputs {
+        msa: out.clone(),
+        summary: (!args.no_summary).then(|| derived(out, "summary", "json")),
+        partial: derived(out, "partial", "fasta"),
+        journal: derived(out, "journal", "jsonl"),
+        per_accession: pick(&args.per_accession, "accessions", "fasta"),
+        accession_table: pick(&args.accession_table, "accessions", "tsv"),
+        flagged: pick(&args.flagged, "flagged", "fasta"),
+        reconstructed: pick(&args.reconstructed, "reconstructed", "fasta"),
+        alts: pick(&args.alts, "alts", "fasta"),
+        bubbles: pick(&args.bubbles, "bubbles", "json"),
+        snv_table: pick(&args.snv_table, "snvs", "tsv"),
+        vcf_dir: args.vcf_dir.clone(),
+    };
+    // No two files on one path, and none over an input.
+    let named: Vec<(&str, &PathBuf)> = [
+        ("-o", Some(&o.msa)),
+        ("the summary", o.summary.as_ref()),
+        ("--per-accession", o.per_accession.as_ref()),
+        ("--accession-table", o.accession_table.as_ref()),
+        ("--flagged", o.flagged.as_ref()),
+        ("--reconstructed", o.reconstructed.as_ref()),
+        ("--alts", o.alts.as_ref()),
+        ("--bubbles", o.bubbles.as_ref()),
+        ("--snv-table", o.snv_table.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(n, p)| p.map(|p| (n, p)))
+    .collect();
+    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    for (i, (a, pa)) in named.iter().enumerate() {
+        for (b, pb) in &named[i + 1..] {
+            if abs(pa) == abs(pb) {
+                return usage(format!("{a} and {b} would both be written to {}", pa.display()));
+            }
+        }
+        not_an_input(args, a, pa)?;
+    }
+    Ok(o)
+}
+
+impl Outputs {
+    /// `(kind, path)` of each on-request output, written or not.
+    fn optional(&self) -> [(&'static str, Option<&PathBuf>); 7] {
+        [
+            ("per_accession", self.per_accession.as_ref()),
+            ("accession_table", self.accession_table.as_ref()),
+            ("flagged", self.flagged.as_ref()),
+            ("reconstructed", self.reconstructed.as_ref()),
+            ("alts", self.alts.as_ref()),
+            ("bubbles", self.bubbles.as_ref()),
+            ("snv_table", self.snv_table.as_ref()),
+        ]
+    }
+
+    /// The kinds this run writes, for `run.outputs` in the summary.
+    fn written(&self) -> Vec<&'static str> {
+        let mut kinds = vec!["alignment"];
+        kinds.extend(self.optional().iter().filter(|(_, p)| p.is_some()).map(|(k, _)| *k));
+        if self.vcf_dir.is_some() {
+            kinds.push("vcfs");
+        }
+        kinds
+    }
+}
+
+/// A finite float in `[lo, hi]`, or a usage error naming the flag. A bare `parse()` accepts
+/// `inf` and `NaN`, which then reach the summary as tokens no JSON parser reads.
 fn finite_in(flag: &str, raw: &str, lo: f64, hi: f64) -> error::Result<f64> {
     let v: f64 = raw
         .parse()
@@ -253,211 +466,257 @@ fn finite_in(flag: &str, raw: &str, lo: f64, hi: f64) -> error::Result<f64> {
     Ok(v)
 }
 
+/// The command line, one flag at a time. `--long=value` is split; a value is otherwise the
+/// next token.
+struct Cursor<'a> {
+    argv: &'a [String],
+    next: usize,
+    flag: &'a str,
+    inline: Option<&'a str>,
+}
+
+impl<'a> Cursor<'a> {
+    fn advance(&mut self) -> Option<&'a str> {
+        let token = self.argv.get(self.next)?.as_str();
+        self.next += 1;
+        (self.flag, self.inline) = match token.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (token, None),
+        };
+        Some(self.flag)
+    }
+
+    fn value(&mut self) -> error::Result<String> {
+        if let Some(v) = self.inline.take() {
+            return Ok(v.to_string());
+        }
+        let v = self.argv.get(self.next).ok_or_else(|| {
+            error::Error::Usage(format!("{} needs a value", self.flag))
+        })?;
+        self.next += 1;
+        Ok(v.clone())
+    }
+
+    /// A value that may be left out: the next token, unless that is another flag. A path
+    /// that begins with `-` has to be given as `--flag=path`.
+    fn optional(&mut self) -> Option<String> {
+        if let Some(v) = self.inline.take() {
+            return Some(v.to_string());
+        }
+        match self.argv.get(self.next) {
+            Some(v) if !v.starts_with('-') => {
+                self.next += 1;
+                Some(v.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn switch(&mut self) -> error::Result<()> {
+        match self.inline.take() {
+            Some(v) => usage(format!("{} takes no value, got {v:?}", self.flag)),
+            None => Ok(()),
+        }
+    }
+
+    fn parsed<T: std::str::FromStr>(&mut self) -> error::Result<T>
+    where
+        T::Err: std::fmt::Display,
+    {
+        let flag = self.flag;
+        self.value()?.parse().map_err(|e| error::Error::Usage(format!("{flag}: {e}")))
+    }
+}
+
+/// What replaced a flag that 0.1.x took.
+fn removed_flag(flag: &str) -> Option<&'static str> {
+    Some(match flag {
+        "-f" | "--out-fasta" => {
+            "-o <FILE> now names the alignment; --reconstructed writes the haplotypes as \
+             reconstructed"
+        }
+        "--out-dir" => "-o <FILE> names the alignment, and other outputs are named after it",
+        "--emit-alts" => "use --alts",
+        "--no-emit-alts" => "alternatives are written only with --alts",
+        "--emit-vcf" => "use --vcf-dir <DIR>",
+        "--no-emit-vcf" => "VCFs are written only with --vcf-dir",
+        "--emit-snv-table" => "use --snv-table",
+        "--no-emit-snv-table" => "the SNV table is written only with --snv-table",
+        "--summary-seqs" | "--no-summary-seqs" => {
+            "the summary holds nothing per accession; use --reconstructed for sequences and \
+             --accession-table for the rest"
+        }
+        _ => return None,
+    })
+}
+
 fn parse_args(argv: &[String]) -> error::Result<Args> {
+    if argv.is_empty() {
+        return usage(
+            "the following arguments are required: -r/--ref, -i/--input or -a/--accession, \
+             -o/--output",
+        );
+    }
     let mut args = Args {
         accession: None,
         accession_list: None,
+        resolved_from: Vec::new(),
         query: Vec::new(),
-        out_dir: PathBuf::from("walker_output"),
-        out_fasta: PathBuf::from("reconstructed_haplotypes.fasta"),
+        out: None,
+        no_summary: false,
+        per_accession: Want::No,
+        accession_table: Want::No,
+        flagged: Want::No,
+        reconstructed: Want::No,
+        alts: Want::No,
+        bubbles: Want::No,
+        snv_table: Want::No,
+        vcf_dir: None,
         scratch_base: None,
         allow_empty: false,
         cfg: Config::default(),
     };
-    let mut i = 0;
-    while i < argv.len() {
-        let flag = argv[i].as_str();
-        let value = || -> error::Result<String> {
-            argv.get(i + 1)
-                .cloned()
-                .ok_or_else(|| error::Error::Usage(format!("{flag} needs a value")))
-        };
+    let mut c = Cursor { argv, next: 0, flag: "", inline: None };
+    while let Some(flag) = c.advance() {
         match flag {
-            "-a" | "--accession" => args.accession = Some(value()?),
-            "-l" | "--accession-list" => args.accession_list = Some(PathBuf::from(value()?)),
-            "-q" | "--query" => args.query.push(PathBuf::from(value()?)),
-            "-o" | "--out-dir" => args.out_dir = PathBuf::from(value()?),
-            "-f" | "--out-fasta" => args.out_fasta = PathBuf::from(value()?),
-            "-k" | "--k" => {
-                args.cfg.k = value()?.parse().map_err(|e| error::Error::Usage(format!("--k: {e}")))?;
+            "-a" | "--accession" => args.accession = Some(c.value()?),
+            "--input" | "-i" | "-l" | "--accession-list" => {
+                args.accession_list = Some(PathBuf::from(c.value()?))
             }
-            "--hops" => {
-                args.cfg.hops = value()?.parse().map_err(|e| error::Error::Usage(format!("--hops: {e}")))?;
+            "--ref" | "-r" | "-q" | "--query" => args.query.push(PathBuf::from(c.value()?)),
+            "--grid-ref" => args.cfg.grid_ref = Some(c.value()?),
+            "-o" | "--output" => args.out = Some(PathBuf::from(c.value()?)),
+            "--no-summary" => {
+                c.switch()?;
+                args.no_summary = true;
             }
+            "--per-accession" => args.per_accession = Want::from(c.optional()),
+            "--accession-table" => args.accession_table = Want::from(c.optional()),
+            "--flagged" => args.flagged = Want::from(c.optional()),
+            "--reconstructed" => args.reconstructed = Want::from(c.optional()),
+            "--alts" => args.alts = Want::from(c.optional()),
+            "--bubbles" => args.bubbles = Want::from(c.optional()),
+            "--snv-table" => args.snv_table = Want::from(c.optional()),
+            "--vcf-dir" => args.vcf_dir = Some(PathBuf::from(c.value()?)),
+            "--align-aa" => {
+                c.switch()?;
+                args.cfg.align_aa = true;
+            }
+            "--genetic-code" => args.cfg.genetic_code = c.parsed()?,
+            "--non-coding" => {
+                c.switch()?;
+                args.cfg.non_coding = true;
+            }
+            "--max-internal-stops" => args.cfg.max_internal_stops = c.parsed()?,
+            "--allow-frameshifts" => {
+                c.switch()?;
+                args.cfg.allow_frameshifts = true;
+            }
+            "-k" | "--k" => args.cfg.k = c.parsed()?,
+            "--hops" => args.cfg.hops = c.parsed()?,
             "--prune-min-abund" => {
-                args.cfg.prune_min_abund =
-                    finite_in("--prune-min-abund", &value()?, 0.0, f64::MAX)? as f32;
+                args.cfg.prune_min_abund = finite_in(flag, &c.value()?, 0.0, f64::MAX)? as f32;
             }
             "--min-abund" => {
-                args.cfg.min_abund = finite_in("--min-abund", &value()?, 0.0, f64::MAX)? as f32;
+                args.cfg.min_abund = finite_in(flag, &c.value()?, 0.0, f64::MAX)? as f32;
             }
-            "--min-vaf" => {
-                args.cfg.min_vaf = finite_in("--min-vaf", &value()?, 0.0, 1.0)?;
-            }
-            "--min-cov" => {
-                args.cfg.min_cov = finite_in("--min-cov", &value()?, 0.0, 1.0)?;
-            }
+            "--min-vaf" => args.cfg.min_vaf = finite_in(flag, &c.value()?, 0.0, 1.0)?,
+            "--min-cov" => args.cfg.min_cov = finite_in(flag, &c.value()?, 0.0, 1.0)?,
             "--primary-tie-eps" => {
-                args.cfg.primary_tie_eps = finite_in("--primary-tie-eps", &value()?, 0.0, 1.0)?;
+                args.cfg.primary_tie_eps = finite_in(flag, &c.value()?, 0.0, 1.0)?;
             }
             "--primary-metric" => {
-                let raw = value()?;
+                let raw = c.value()?;
                 args.cfg.primary_metric = PrimaryMetric::parse(&raw).ok_or_else(|| {
                     error::Error::Usage(format!(
                         "--primary-metric: expected matched | cov | pident | cov_x_pident, got {raw:?}"
                     ))
                 })?;
             }
-            "--min-shared-kmers" => {
-                args.cfg.min_shared_kmers = value()?.parse().map_err(|e| error::Error::Usage(format!("--min-shared-kmers: {e}")))?;
-            }
-            "--spool-dir" => args.cfg.spool_dir = Some(PathBuf::from(value()?)),
-            "--max-subgraph-nodes" => {
-                args.cfg.max_subgraph_nodes = value()?
-                    .parse()
-                    .map_err(|e| error::Error::Usage(format!("--max-subgraph-nodes: {e}")))?;
-            }
+            "--min-shared-kmers" => args.cfg.min_shared_kmers = c.parsed()?,
+            "--spool-dir" => args.cfg.spool_dir = Some(PathBuf::from(c.value()?)),
+            "--max-subgraph-nodes" => args.cfg.max_subgraph_nodes = c.parsed()?,
             "--max-size-mb" => {
-                let mb: u64 = value()?.parse().map_err(|e| error::Error::Usage(format!("--max-size-mb: {e}")))?;
-                // saturate rather than wrap: an absurd value should mean "no cap", not a tiny one.
+                let mb: u64 = c.parsed()?;
+                // Saturate rather than wrap: an absurd value means "no cap", not a tiny one.
                 args.cfg.max_compressed_bytes = mb.saturating_mul(1024 * 1024);
             }
-            "-t" | "--threads" => args.cfg.graphaligner_threads = at_least_one("--threads", &value()?)?,
-            "-w" | "--workers" => args.cfg.compute_workers = at_least_one("--workers", &value()?)?,
-            "--fetch-workers" => args.cfg.fetch_workers = at_least_one("--fetch-workers", &value()?)?,
+            "-t" | "--threads" => args.cfg.graphaligner_threads = at_least_one("--threads", &c.value()?)?,
+            "-w" | "--workers" => args.cfg.compute_workers = at_least_one("--workers", &c.value()?)?,
+            "--fetch-workers" => args.cfg.fetch_workers = at_least_one(flag, &c.value()?)?,
             "--fetch-attempts" => {
-                args.cfg.fetch_attempts =
-                    at_least_one("--fetch-attempts", &value()?)?.try_into().map_err(|_| {
-                        error::Error::Usage("--fetch-attempts: too large".to_string())
-                    })?;
+                args.cfg.fetch_attempts = at_least_one(flag, &c.value()?)?
+                    .try_into()
+                    .map_err(|_| error::Error::Usage("--fetch-attempts: too large".to_string()))?;
             }
-            "--fetch-timeout" => {
-                args.cfg.fetch_timeout_secs =
-                    at_least_one("--fetch-timeout", &value()?)? as u64;
-            }
-            "--scratch-dir" => args.scratch_base = Some(PathBuf::from(value()?)),
-            "--graphaligner" => args.cfg.graphaligner_bin = value()?,
-            // 0 is meaningful (wait forever), so this is a plain parse, not `at_least_one`.
-            "--graphaligner-timeout" => {
-                args.cfg.graphaligner_timeout_secs = value()?.parse().map_err(|e| {
-                    error::Error::Usage(format!("--graphaligner-timeout: {e}"))
-                })?;
-            }
-            // The prune sweep is the reason this flag exists, so it validates its range
-            // rather than just parsing.
-            // A boolean, so it consumes no value and must not fall through to `value()`.
-            "--alt-max-detour" => {
-                args.cfg.alt_max_detour = value()?.parse().map_err(|e| {
-                    error::Error::Usage(format!("--alt-max-detour: {e}"))
-                })?;
-            }
-            // Both are on by default, so the useful switch is the one that turns them off.
-            // The positive forms stay accepted so existing command lines keep working.
+            "--fetch-timeout" => args.cfg.fetch_timeout_secs = at_least_one(flag, &c.value()?)? as u64,
+            "--scratch-dir" => args.scratch_base = Some(PathBuf::from(c.value()?)),
+            "--graphaligner" => args.cfg.graphaligner_bin = c.value()?,
+            // 0 is meaningful (wait forever), so a plain parse, not `at_least_one`.
+            "--graphaligner-timeout" => args.cfg.graphaligner_timeout_secs = c.parsed()?,
+            "--alt-max-detour" => args.cfg.alt_max_detour = c.parsed()?,
+            // Both spellings of each switch are accepted; the help lists the useful one.
             "--prefer-majority" | "--no-prefer-majority" => {
+                c.switch()?;
                 args.cfg.prefer_majority = flag == "--prefer-majority";
-                i += 1;
-                continue;
             }
-            // A no-op against the default, but every other boolean flag has a positive
-            // spelling and a user scripting them should not have to remember which.
             "--indel-alts" | "--no-indel-alts" => {
+                c.switch()?;
                 args.cfg.allow_indel_alts = flag == "--indel-alts";
-                i += 1;
-                continue;
             }
             "--allow-frameshift-alts" => {
+                c.switch()?;
                 args.cfg.allow_frameshift_alts = true;
-                i += 1;
-                continue;
             }
-            "--max-alt-indel" => {
-                args.cfg.max_alt_indel = value()?.parse().map_err(|e| {
-                    error::Error::Usage(format!("--max-alt-indel: {e}"))
-                })?;
-            }
+            "--max-alt-indel" => args.cfg.max_alt_indel = c.parsed()?,
             "--allow-empty" => {
+                c.switch()?;
                 args.allow_empty = true;
-                i += 1;
-                continue;
             }
-            "--unitigs-cache" => {
-                args.cfg.unitigs_cache = Some(PathBuf::from(value()?));
-            }
+            "--unitigs-cache" => args.cfg.unitigs_cache = Some(PathBuf::from(c.value()?)),
             "--offline" => {
+                c.switch()?;
                 args.cfg.offline = true;
-                i += 1;
-                continue;
             }
             "--revalidate" => {
+                c.switch()?;
                 args.cfg.revalidate = true;
-                i += 1;
-                continue;
             }
             "--fetch-only" => {
+                c.switch()?;
                 args.cfg.fetch_only = true;
-                i += 1;
-                continue;
-            }
-            "--emit-alts" | "--no-emit-alts" => {
-                args.cfg.emit_alts = flag == "--emit-alts";
-                i += 1;
-                continue;
-            }
-            "--emit-vcf" | "--no-emit-vcf" => {
-                args.cfg.emit_vcf = flag == "--emit-vcf";
-                i += 1;
-                continue;
-            }
-            "--emit-snv-table" | "--no-emit-snv-table" => {
-                args.cfg.emit_snv_table = flag == "--emit-snv-table";
-                i += 1;
-                continue;
             }
             "--max-alts" => {
-                let raw = value()?;
+                let raw = c.value()?;
                 args.cfg.max_alts = raw.parse().map_err(|_| {
                     error::Error::Usage(format!("--max-alts needs a number, got {raw:?}"))
                 })?;
-                i += 2;
-                continue;
             }
             "--rescue-minority" | "--no-rescue-minority" => {
+                c.switch()?;
                 args.cfg.rescue_minority = flag == "--rescue-minority";
-                i += 1;
-                continue;
             }
-            "--summary-seqs" | "--no-summary-seqs" => {
-                args.cfg.summary_seqs = flag == "--summary-seqs";
-                i += 1;
-                continue;
-            }
-            "--min-abund-frac" => {
-                let raw = value()?;
+            "--min-abund-frac" | "--prune-frac" => {
+                let raw = c.value()?;
                 let v: f64 = raw.parse().map_err(|_| {
-                    error::Error::Usage(format!("--min-abund-frac needs a number, got {raw:?}"))
+                    error::Error::Usage(format!("{flag} needs a number, got {raw:?}"))
                 })?;
                 if !(0.0..1.0).contains(&v) {
-                    return Err(error::Error::Usage(format!(
-                        "--min-abund-frac must be in [0.0, 1.0), got {v}"
-                    )));
+                    return usage(format!("{flag} must be in [0.0, 1.0), got {v}"));
                 }
-                args.cfg.min_abund_frac = v;
-            }
-            "--prune-frac" => {
-                let raw = value()?;
-                let v: f64 = raw.parse().map_err(|_| {
-                    error::Error::Usage(format!("--prune-frac needs a number, got {raw:?}"))
-                })?;
-                if !(0.0..1.0).contains(&v) {
-                    return Err(error::Error::Usage(format!(
-                        "--prune-frac must be in [0.0, 1.0), got {v}"
-                    )));
+                if flag == "--prune-frac" {
+                    args.cfg.prune_frac = v;
+                } else {
+                    args.cfg.min_abund_frac = v;
                 }
-                args.cfg.prune_frac = v;
             }
-            other => return Err(error::Error::Usage(format!("unknown flag {other}"))),
+            other => {
+                return match removed_flag(other) {
+                    Some(instead) => usage(format!("{other} was removed in 0.2.0: {instead}")),
+                    None => usage(format!("unknown flag {other}")),
+                }
+            }
         }
-        i += 2;
     }
     Ok(args)
 }
@@ -525,8 +784,8 @@ fn main() -> ExitCode {
     pin_mmap_threshold();
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
-    if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{USAGE}");
+    if argv.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{}", help_text(&prog()));
         return ExitCode::SUCCESS;
     }
     if argv.iter().any(|a| a == "-V" || a == "--version") {
@@ -535,26 +794,23 @@ fn main() -> ExitCode {
     }
 
     let args = match parse_args(&argv) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
+        Ok(mut a) => {
+            if let Ok(v) = std::env::var(ORIGIN_ENV) {
+                a.resolved_from = origin_paths(&v);
+            }
+            a
         }
+        Err(e) => return report(&e),
     };
 
-    if let Err(e) = real_main(args) {
-        eprintln!("error: {e}");
-        return ExitCode::from(e.exit_code());
+    match real_main(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => report(&e),
     }
-    ExitCode::SUCCESS
 }
 
-/// Whether a finished run counts as a success. One reconstruction is enough: a bad
-/// accession must not sink a 10,000-accession shard. With none, the run fails, unless
-/// `allow_empty` and every accession was a negative (nothing found, not an error). A run
-/// in which every accession errored fails with its own exit code, whatever `allow_empty`.
-/// A line each for the prune outcomes and the provisional results, which `summary.json`
-/// records per accession, so a large run's log says how often each happened.
+/// A line each for the prune outcomes and the provisional results, so a large run's log
+/// says how often each happened.
 fn decision_lines(results: &[types::AccessionResult], guard: f64) -> Vec<String> {
     use types::PruneResult as P;
     let mut lines = Vec::new();
@@ -623,8 +879,8 @@ fn mixed_gene_warning(cfg: &config::Config, queries: &[types::Query]) -> Option<
     Some(format!(
         "[warn] multi-anchor: the {} references fall into {} groups sharing under {:.0}% of \
          their {}-mers ({}{}); one primary is kept per accession, so an accession carrying \
-         more than one of these genes reports only the winner and the rest stay unselected \
-         candidates in summary.json",
+         more than one of these genes reports only the winner; the accession table lists \
+         the others as candidates",
         queries.len(),
         groups.len(),
         stages::anchor::GROUP_MIN_SHARE * 100.0,
@@ -634,9 +890,13 @@ fn mixed_gene_warning(cfg: &config::Config, queries: &[types::Query]) -> Option<
     ))
 }
 
-fn check_run(results: &[types::AccessionResult], allow_empty: bool) -> error::Result<()> {
+/// Whether a finished run counts as a success, by what reached the alignment.
+///
+/// One row is enough: a bad accession must not sink a 10,000-accession shard. With none the
+/// run fails, unless `allow_empty` and nothing errored. Any error is a failure of the run,
+/// even beside rows: 3 when every accession errored, 4 when some did and rows were written.
+fn check_run(results: &[types::AccessionResult], rows: usize, allow_empty: bool) -> error::Result<()> {
     let total = results.len();
-    let success = results.iter().filter(|r| r.outcome == types::Outcome::Success).count();
     let errors = results.iter().filter(|r| r.outcome == types::Outcome::Failed).count();
     if total == 0 {
         return Ok(());
@@ -644,18 +904,14 @@ fn check_run(results: &[types::AccessionResult], allow_empty: bool) -> error::Re
     if errors == total {
         return Err(error::Error::AllErrored { total });
     }
-    // Any error is a failure of the run, even beside successes: returning `Ok` on the first
-    // success means a 5,000-accession run in which 8 panicked exits 0 and the scheduler sees
-    // a green job. The successes are still written; the exit code just stops claiming they
-    // were the whole story.
     if errors > 0 {
-        return Err(if success > 0 {
-            error::Error::SomeErrored { total, success, errors }
+        return Err(if rows > 0 {
+            error::Error::SomeErrored { total, success: rows, errors }
         } else {
             error::Error::NothingReconstructed { total, errors }
         });
     }
-    if success > 0 || allow_empty {
+    if rows > 0 || allow_empty {
         return Ok(());
     }
     Err(error::Error::NothingReconstructed { total, errors })
@@ -674,57 +930,102 @@ fn check_fetch(ok: usize, negatives: usize, errors: usize, allow_empty: bool) ->
     Ok(())
 }
 
+/// Where `--fetch-only` writes: `(summary, accession table)`. `-o` names the summary; without
+/// it the summary goes beside the objects it describes.
+fn fetch_outputs(args: &Args) -> error::Result<(PathBuf, Option<PathBuf>)> {
+    for (want, flag) in [
+        (&args.per_accession, "--per-accession"),
+        (&args.flagged, "--flagged"),
+        (&args.reconstructed, "--reconstructed"),
+        (&args.alts, "--alts"),
+        (&args.bubbles, "--bubbles"),
+        (&args.snv_table, "--snv-table"),
+    ] {
+        if *want != Want::No {
+            return usage(format!("{flag} has nothing to write under --fetch-only"));
+        }
+    }
+    if args.vcf_dir.is_some() {
+        return usage("--vcf-dir has nothing to write under --fetch-only");
+    }
+    if args.no_summary && args.out.is_some() {
+        return usage(
+            "under --fetch-only -o names the summary, and --no-summary asks for none; name \
+             the table with --accession-table <FILE>",
+        );
+    }
+    let cache = args.cfg.unitigs_cache.as_ref().expect("checked by the caller");
+    let summary = match &args.out {
+        Some(p) if p.is_dir() || p.to_string_lossy().ends_with('/') => {
+            return usage(format!("-o {:?} must name a file: under --fetch-only, the summary", p))
+        }
+        Some(p) => p.clone(),
+        None => cache.join("fetch.summary.json"),
+    };
+    let table = match &args.accession_table {
+        Want::No => None,
+        Want::Named(p) => Some(p.clone()),
+        Want::Derived => {
+            let name = summary.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            Some(match name.strip_suffix(".summary.json") {
+                Some(stem) => summary.with_file_name(format!("{stem}.accessions.tsv")),
+                None => derived(&summary, "accessions", "tsv"),
+            })
+        }
+    };
+    not_an_input(args, "-o", &summary)?;
+    if let Some(t) = &table {
+        not_an_input(args, "--accession-table", t)?;
+        let abs = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        if abs(t) == abs(&summary) {
+            return usage(format!(
+                "the summary and --accession-table would both be written to {}",
+                t.display()
+            ));
+        }
+    }
+    Ok((summary, table))
+}
+
 fn real_main(mut args: Args) -> error::Result<()> {
     // ---- validate offline / cache flag combinations -----------------------
     if args.cfg.offline && args.cfg.unitigs_cache.is_none() {
-        return Err(error::Error::Usage(
-            "--offline requires --unitigs-cache <DIR>".into(),
-        ));
+        return usage("--offline requires --unitigs-cache <DIR>");
     }
     if args.cfg.fetch_only && args.cfg.unitigs_cache.is_none() {
-        return Err(error::Error::Usage(
-            "--fetch-only requires --unitigs-cache <DIR>".into(),
-        ));
+        return usage("--fetch-only requires --unitigs-cache <DIR>");
     }
     if args.cfg.revalidate && args.cfg.unitigs_cache.is_none() {
-        return Err(error::Error::Usage(
+        return usage(
             "--revalidate requires --unitigs-cache <DIR>: there is nothing to revalidate \
-             without a cache"
-                .into(),
-        ));
+             without a cache",
+        );
     }
-    // Refused rather than silently ignored. Both flags are about trusting the cache and they
-    // want opposite things: --offline forbids the network this needs, so a run with both
-    // would quietly do no revalidation at all while its settings claimed otherwise.
+    // Refused rather than ignored: --offline forbids the network --revalidate needs.
     if args.cfg.revalidate && args.cfg.offline {
-        return Err(error::Error::Usage(
+        return usage(
             "--revalidate and --offline are mutually exclusive: revalidating means asking \
-             the bucket, which --offline forbids"
-                .into(),
-        ));
+             the bucket, which --offline forbids",
+        );
+    }
+
+    // Where everything goes, before anything is read.
+    let fetch_paths = if args.cfg.fetch_only { Some(fetch_outputs(&args)?) } else { None };
+    let outputs = if args.cfg.fetch_only { None } else { Some(resolve_outputs(&args)?) };
+    if let Some(o) = &outputs {
+        args.cfg.keep_alts = o.alts.is_some();
+        args.cfg.keep_bubbles = o.bubbles.is_some();
     }
 
     // ---- INTO the pipeline ------------------------------------------------
-    // --fetch-only does not need a query: the compute stages never run.
-    //
-    // Multi-anchor is auto-enabled when the collected reference set has more than one
-    // record, from any combination: several -q files, one multi-record file, or both.
-    // The single-file/single-record legacy path stays byte-identical (uses `read_query`).
-    // Any wider intake uses `read_query_set`, and is announced below.
+    // --fetch-only needs no reference: the compute stages never run. Each reference file is
+    // read once, because it may be a pipe.
     let queries: Option<Vec<crate::types::Query>> = if args.cfg.fetch_only {
         None
     } else {
         if args.query.is_empty() {
-            return Err(error::Error::Usage("--query is required".into()));
+            return usage("--ref is required");
         }
-        // Try the legacy single-file path first for its n_records semantics. If that file
-        // turns out to hold more than one record, the whole pool goes into the anchor union
-        // and the align fan-out instead.
-        //
-        // Both decisions are made from ONE read of the file. Every input the walker takes may
-        // be a pipe (`-q <(zcat ref.fa.gz)`, `-q /dev/stdin`), which can only be read once,
-        // so opening the path twice kills a multi-record query with "no FASTA records found"
-        // on the second open, naming a file that is perfectly good.
         Some(if args.query.len() == 1 {
             let path = args.query[0].clone();
             let bytes = io::input::read_input(&path, "query")?;
@@ -739,34 +1040,49 @@ fn real_main(mut args: Args) -> error::Result<()> {
         })
     };
 
-    // `n_listed` is what the user asked for, before duplicates were dropped; the summary
-    // reports the difference rather than letting it disappear (`docs/summaries.md`).
-    let (accessions, n_listed) = match (&args.accession, &args.accession_list) {
-        // `-a` used to win silently, so a run meant for a whole list did one accession.
-        (Some(_), Some(_)) => {
-            return Err(error::Error::Usage(
-                "give --accession or --accession-list, not both".into(),
-            ))
+    // The grid, and with it the reference checks, before anything is fetched.
+    let grid = match &queries {
+        None => None,
+        Some(q) => {
+            let g = grid::build_grid(q, args.cfg.grid_ref.as_deref(), args.cfg.genetic_code, args.cfg.non_coding)?;
+            if args.cfg.align_aa && !g.is_cds {
+                return usage(format!(
+                    "--align-aa needs a coding grid reference, and {} is not one",
+                    g.id
+                ));
+            }
+            // The id is CHROM and `##contig=<ID=...>` in every VCF.
+            if args.vcf_dir.is_some() && !io::output::valid_contig_id(&g.id) {
+                return Err(error::Error::Input(format!(
+                    "the grid reference id {:?} cannot be a VCF contig name. Rename the record: \
+                     letters, digits and !#$%&+./:;?@^_|~- are allowed, and * = after the first \
+                     character.",
+                    g.id
+                )));
+            }
+            Some(g)
         }
+    };
+
+    // `n_listed` is what was asked for, before duplicates were dropped.
+    let (accessions, n_listed) = match (&args.accession, &args.accession_list) {
+        (Some(_), Some(_)) => return usage("give --accession or --input, not both"),
         (Some(a), None) => {
-            // The list path has always validated; `-a` did not, though the value reaches the
-            // same URL and the same two filesystem paths.
-            let acc = io::input::validate_accession(a, "--accession")?;
-            // `-a srr8209082` used to 404 and be recorded as `no_logan_data`, a
-            // biological negative about a run Logan does have.
+            let acc = io::input::validate_accession(a, "--accession")
+                .map_err(error::Error::on_the_command_line)?;
             if acc != *a {
                 eprintln!(
-                    "[warn] --accession {a:?} read as {acc:?}: Logan's bucket is                      case-sensitive, and the output files use the uppercase form"
+                    "[warn] --accession {a:?} read as {acc:?}: Logan's bucket is \
+                     case-sensitive, and the outputs use the uppercase form"
                 );
             }
             (vec![acc], 1)
         }
-        (None, Some(p)) => io::input::read_accession_list_counted(p)?,
-        (None, None) => {
-            return Err(error::Error::Usage(
-                "provide --accession or --accession-list".into(),
-            ))
-        }
+        (None, Some(p)) => io::input::read_accession_list_counted(
+            p,
+            origin_label(&args.resolved_from).as_deref(),
+        )?,
+        (None, None) => return usage("provide --accession or --input"),
     };
 
     // ---- the pipeline -----------------------------------------------------
@@ -967,25 +1283,17 @@ fn real_main(mut args: Args) -> error::Result<()> {
         );
     }
 
-    // The run's own clock, for `run.started` and `run.wall_seconds` in the summary. Started
-    // here rather than at process entry so it measures the work, not the argument parsing,
-    // and `n_requested` is taken before the pipeline consumes the list. Above the
-    // `--fetch-only` branch because that path writes a summary too.
+    // The run's own clock, for `run.started` and `run.wall_seconds` in the summary.
     let started = std::time::SystemTime::now();
     let run_clock = std::time::Instant::now();
     let n_requested = n_listed;
 
-    // --fetch-only takes the short path: fill the cache and exit. No compute pool, no
-    // reconstruction, no query. Success = every accession is in the cache after this.
-    //
-    // It does write `fetch.summary.json`, because a cache with no record of where its bytes
-    // came from is not a frozen input, it is just a directory. Rule 4 of the summary contract
-    // applies here as everywhere: the summary is written even when the fetch fails.
-    if args.cfg.fetch_only {
-        // Same reason as the walk below: an `-o` that cannot be made is a fact about this
-        // command, not about the bucket, so find it before downloading a cohort. No journal
-        // here, because the cache entries a fetch writes ARE its durable output.
-        std::fs::create_dir_all(&args.out_dir).map_err(error::file_err("create", &args.out_dir))?;
+    // --fetch-only: fill the cache and exit. It still writes a summary, on failure too,
+    // unless --no-summary.
+    if let Some((summary_path, table_path)) = fetch_paths {
+        if let Some(parent) = summary_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(error::file_err("create", parent))?;
+        }
         let summary = pipeline::run_fetch_only(&args.cfg, accessions)?;
         let ok = summary.success;
         let negatives = summary.results.iter().filter(|r| r.outcome.is_negative()).count();
@@ -994,57 +1302,51 @@ fn real_main(mut args: Args) -> error::Result<()> {
             "[logan-walker --fetch-only] {ok} fetched, {negatives} not available \
              (no Logan data or over --max-size-mb), {errors} failed"
         );
-
-        let summary_path = args.out_dir.join("fetch.summary.json");
-        // Decided here so the summary can state the code rather than guess it from counts.
         let verdict = check_fetch(ok, negatives, errors, args.allow_empty);
         let run = io::output::RunInfo {
-            // GraphAligner never runs here, so `tool.external` stays empty rather than
-            // naming a tool that did no work.
             graphaligner: None,
             cfg: &args.cfg,
             queries: &[],
+            grid: None,
+            clean: io::output::CleanStats::default(),
+            outputs: if table_path.is_some() { vec!["accession_table"] } else { Vec::new() },
             started,
             wall_seconds: run_clock.elapsed().as_secs_f64(),
             n_requested,
+            n_ok: ok,
             exit_code: verdict.as_ref().err().map_or(0, |e| e.exit_code()),
         };
-        let written = std::fs::create_dir_all(&args.out_dir)
-            .map_err(error::file_err("create", &args.out_dir))
-            .and_then(|()| {
-                io::output::write_summary(&summary, &run, &summary_path)
-                    .map_err(|e| e.at("write", &summary_path))
-            });
-        if let Err(e) = written {
-            // A failed write must not mask a failed fetch, and must not be swallowed when
-            // the fetch was fine.
-            eprintln!("[logan-walker] write failed: {e}");
+        let mut first_err: Option<error::Error> = None;
+        let mut keep = |r: error::Result<()>| {
+            if let Err(e) = r {
+                eprintln!("[logan-walker] write failed: {e}");
+                first_err.get_or_insert(e);
+            }
+        };
+        if let Some(p) = &table_path {
+            keep(io::table::write_accession_table(&summary, None, None, p).map_err(|e| e.at("write", p)));
+        }
+        if args.no_summary {
+            io::output::remove_stale(&summary_path, Some(io::output::SUMMARY_HEAD));
+        } else {
+            keep(io::output::write_summary(&summary, &run, &summary_path).map_err(|e| e.at("write", &summary_path)));
+        }
+        if let Some(e) = first_err {
+            // A failed write must not mask a failed fetch.
             verdict?;
             return Err(e);
         }
-        eprintln!("[logan-walker --fetch-only] wrote {}", summary_path.display());
+        if !args.no_summary {
+            eprintln!("[logan-walker --fetch-only] wrote {}", summary_path.display());
+        }
         return verdict;
     }
 
-    // Unwrap the query set for the full pipeline. The guard above ensures it is Some here.
     let queries = queries.expect("queries is Some when not --fetch-only");
+    let grid = grid.expect("the grid is built whenever there are queries");
+    let outputs = outputs.expect("outputs are resolved when not --fetch-only");
 
-    // The id reaches CHROM and `##contig=<ID=...>` verbatim, so refuse one that
-    // cannot legally appear there rather than writing a VCF no parser will read.
-    for q in &queries {
-        let id = if q.record_id.is_empty() { &q.name } else { &q.record_id };
-        if !io::output::valid_contig_id(id) {
-            return Err(error::Error::Usage(format!(
-                "reference id {id:?} cannot be a VCF contig name. Rename the record in {}: \
-                 letters, digits and !#$%&+./:;?@^_|~- are allowed, and * = after the first \
-                 character.",
-                q.path.display()
-            )));
-        }
-    }
-
-    // Checked before any download rather than per accession, so a missing binary fails the
-    // run once instead of failing every accession after its unitigs have been fetched.
+    // Checked before any download, so a missing binary fails the run once.
     let bin = stages::align::resolve_binary(&args.cfg)?;
     let version = stages::align::version(&bin)?;
     eprintln!("[logan-walker] GraphAligner: {version} ({})", bin.display());
@@ -1062,7 +1364,7 @@ fn real_main(mut args: Args) -> error::Result<()> {
     args.cfg.scratch_dir = scratch.path().to_path_buf();
     if queries.len() > 1 {
         eprintln!(
-            "[logan-walker] multi-anchor mode: {} references from {} -q file(s); each \
+            "[logan-walker] multi-anchor mode: {} references from {} --ref file(s); each \
              accession's primary is the reference chosen by --primary-metric {}",
             queries.len(),
             args.query.len(),
@@ -1072,150 +1374,183 @@ fn real_main(mut args: Args) -> error::Result<()> {
             eprintln!("{line}");
         }
     }
+    eprintln!(
+        "[logan-walker] grid reference: {} ({} nt, {}); alignment by {}",
+        grid.id,
+        grid.seq.len(),
+        if grid.is_cds { format!("coding, genetic code {}", grid.code.id) } else { "non-coding".to_string() },
+        if args.cfg.align_aa { "amino acids" } else { "nucleotides" }
+    );
+    for line in grid::off_grid_warnings(&grid, &queries) {
+        eprintln!("{line}");
+    }
 
-    // Touch the output locations BEFORE the cohort runs, so an unusable `-o` (a regular
-    // file of that name) or an `-f` whose parent does not exist fails in a fraction of a
-    // second rather than after every accession has been fetched and aligned. The probe
-    // leaves the filesystem as it found it: `-f` is created only to see whether it can be,
-    // and removed again if it was not already there, so the canonical FASTA stays something
-    // only a finished run writes.
-    std::fs::create_dir_all(&args.out_dir).map_err(error::file_err("create", &args.out_dir))?;
-    if let Some(parent) = args.out_fasta.parent() {
-        if !parent.as_os_str().is_empty() {
+    // Touch every output location BEFORE the cohort runs, so an unusable path fails in a
+    // fraction of a second rather than after every accession has been fetched and aligned.
+    // The probe leaves the filesystem as it found it.
+    let files: Vec<&PathBuf> = [Some(&outputs.msa), outputs.summary.as_ref()]
+        .into_iter()
+        .flatten()
+        .chain(outputs.optional().into_iter().filter_map(|(_, p)| p))
+        .collect();
+    for path in files {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(error::file_err("create", parent))?;
         }
+        let existed = path.exists();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(error::file_err("open", path))?;
+        if !existed {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    let fasta_existed = args.out_fasta.exists();
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&args.out_fasta)
-        .map_err(error::file_err("open", &args.out_fasta))?;
-    if !fasta_existed {
-        let _ = std::fs::remove_file(&args.out_fasta);
+    if let Some(dir) = &outputs.vcf_dir {
+        std::fs::create_dir_all(dir).map_err(error::file_err("create", dir))?;
     }
 
-    // A journal of what has finished, so a run that is killed leaves its
-    // reconstructions and a list of what it got through. Removed below once the real outputs
-    // are on disk.
-    let journal = io::output::Journal::create(&args.out_dir, &queries[0].name)?;
-    let (partial_fa, journal_jsonl) = journal.paths();
-    // stderr, with the other startup notices. Not stdout: that stream carries the progress
-    // lines a pipeline reads, and a run whose reader goes away ends at its first stdout
-    // write, so putting a startup line there would move when that happens.
+    // What has finished so far, so a run that is killed leaves its reconstructions and a
+    // list of what it got through. Removed once the real outputs are on disk.
+    let journal = io::output::Journal::create(&outputs.partial, &outputs.journal)?;
     eprintln!(
         "[logan-walker] progress is journalled to {} and {}; both are removed when the run \
          finishes writing its outputs",
-        partial_fa.display(),
-        journal_jsonl.display()
+        outputs.partial.display(),
+        outputs.journal.display()
     );
 
-    let mut summary = pipeline::run(&args.cfg, accessions, &queries, Some(&journal))?;
+    let summary = pipeline::run(&args.cfg, accessions, &queries, &grid, Some(&journal))?;
 
     // ---- OUT of the pipeline ----------------------------------------------
     //
-    // Every writer is attempted and the summary is ALWAYS written, with the first error
-    // returned at the end. Chaining them with `?` lets one write failure after the compute
-    // (a full disk, a directory in the way) throw away the whole shard's per-accession status
-    // and timings although every accession reconstructed. The run still exits non-zero.
+    // Every writer is attempted and the summary is always written; the first error is
+    // returned at the end. The verdict is reached first, so the summary can state it.
+    let collapsed = io::msa::collapse(&summary.results);
+    let verdict = check_run(&summary.results, collapsed.n_clean, args.allow_empty);
     let mut first_err: Option<error::Error> = None;
-    // The run's verdict, reached before any output is written so the summary can state the
-    // exit code instead of inferring it from counts, and returned unchanged at the end.
-    let verdict = check_run(&summary.results, args.allow_empty);
-    // Scoped so the closure's mutable borrow of `first_err` ends before it is read.
     {
-    let mut keep = |r: error::Result<()>| {
-        if let Err(e) = r {
-            eprintln!("[logan-walker] write failed: {e}");
-            first_err.get_or_insert(e);
+        let mut keep = |r: error::Result<()>, path: &std::path::Path| {
+            if let Err(e) = r.map_err(|e| e.at("write", path)) {
+                eprintln!("[logan-walker] write failed: {e}");
+                first_err.get_or_insert(e);
+            }
+        };
+        keep(io::msa::write_msa(&summary, &collapsed, &grid, &outputs.msa), &outputs.msa);
+        if let Some(p) = &outputs.per_accession {
+            keep(io::msa::write_per_accession(&summary, &grid, p), p);
         }
-    };
-    keep(io::output::write_fasta(&summary, &args.out_fasta).map_err(|e| e.at("write", &args.out_fasta)));
-    let bubbles = args.out_dir.join("bubbles.json");
-    keep(io::output::write_bubbles(&summary, &bubbles).map_err(|e| e.at("write", &bubbles)));
-    // One alignment pass per accession, shared by both writers.
-    if args.cfg.emit_vcf || args.cfg.emit_snv_table {
-        let sites = io::output::snv_sites_all(&mut summary, &queries);
-        if args.cfg.emit_vcf {
-            keep(io::output::write_vcfs(&summary, &queries, &args.out_dir, &sites)
-                .map_err(|e| e.at("write VCFs in", &args.out_dir)));
+        if let Some(p) = &outputs.accession_table {
+            keep(io::table::write_accession_table(&summary, Some(&collapsed), Some(&grid), p), p);
         }
-        if args.cfg.emit_snv_table {
-            let snvs = args.out_dir.join("snvs.tsv");
-            keep(io::output::write_snv_table(&summary, &queries, &snvs, &sites)
-                .map_err(|e| e.at("write", &snvs)));
+        if let Some(p) = &outputs.flagged {
+            keep(io::msa::write_flagged(&summary, p), p);
         }
-    }
-    if args.cfg.emit_alts {
-        let alts = args.out_dir.join("alt_haplotypes.fasta");
-        keep(io::output::write_alts(&summary, &alts).map_err(|e| e.at("write", &alts)));
-    }
-    // A rerun with a writer switched off must not leave the previous run's file beside
-    // fresh results, with nothing to show the mismatch. Remove our own leftovers; a file we
-    // did not write is left alone.
-    io::output::remove_disabled_outputs(&args.cfg, &args.out_dir, &summary);
-    let summary_path = args.out_dir.join(format!("{}.summary.json", queries[0].name));
-    let bin_display = bin.display().to_string();
-    let run = io::output::RunInfo {
-        graphaligner: Some((&version, &bin_display)),
-        cfg: &args.cfg,
-        queries: &queries,
-        started,
-        wall_seconds: run_clock.elapsed().as_secs_f64(),
-        n_requested,
-        exit_code: verdict.as_ref().err().map_or(0, |e| e.exit_code()),
-    };
-    keep(io::output::write_summary(&summary, &run, &summary_path)
-        .map_err(|e| e.at("write", &summary_path)));
-    // Beside the summary, and on the same terms: written whatever the run's outcome, so a
-    // workflow can read it without first deciding whether the run went well enough to have
-    // produced one.
-    let skipped_path = args.out_dir.join(format!("{}.skipped.tsv", queries[0].name));
-    keep(io::output::write_skipped(&summary, &skipped_path)
-        .map_err(|e| e.at("write", &skipped_path)));
+        if let Some(p) = &outputs.reconstructed {
+            keep(io::output::write_fasta(&summary, p), p);
+        }
+        if let Some(p) = &outputs.alts {
+            keep(io::output::write_alts(&summary, p), p);
+        }
+        if let Some(p) = &outputs.bubbles {
+            keep(io::output::write_bubbles(&summary, p), p);
+        }
+        if let Some(p) = &outputs.snv_table {
+            keep(io::output::write_snv_table(&summary, &grid, p), p);
+        }
+        if let Some(dir) = &outputs.vcf_dir {
+            keep(io::output::write_vcfs(&summary, &grid, dir), dir);
+        }
+        // A rerun asking for fewer outputs must not leave the earlier run's files beside
+        // fresh results. Only at derived names, and tables only when they are ours.
+        let table_header = io::table::header();
+        for (kind, _flag, word, ext) in OPTIONAL {
+            // Written at its derived name this run: not stale. Written elsewhere, or not at
+            // all: whatever is at the derived name is from an earlier run.
+            let at_derived = derived(&outputs.msa, word, ext);
+            let here = outputs.optional().iter().any(|(k, p)| *k == kind && p.is_some_and(|p| *p == at_derived));
+            if here {
+                continue;
+            }
+            let header = match kind {
+                "accession_table" => Some(table_header.as_bytes()),
+                "snv_table" => Some(io::output::SNV_TABLE_HEADER.as_bytes()),
+                _ => None,
+            };
+            io::output::remove_stale(&at_derived, header);
+        }
+        let bin_display = bin.display().to_string();
+        let run = io::output::RunInfo {
+            graphaligner: Some((&version, &bin_display)),
+            cfg: &args.cfg,
+            queries: &queries,
+            grid: Some(&grid),
+            clean: collapsed.stats(&summary.results, &grid),
+            outputs: outputs.written(),
+            started,
+            wall_seconds: run_clock.elapsed().as_secs_f64(),
+            n_requested,
+            n_ok: collapsed.n_clean,
+            exit_code: verdict.as_ref().err().map_or(0, |e| e.exit_code()),
+        };
+        match &outputs.summary {
+            Some(p) => keep(io::output::write_summary(&summary, &run, p), p),
+            // An earlier run's summary would describe a different alignment.
+            None => io::output::remove_stale(
+                &derived(&outputs.msa, "summary", "json"),
+                Some(io::output::SUMMARY_HEAD),
+            ),
+        }
     }
     if let Some(e) = first_err {
-        // The real outputs are incomplete, so the journal is the only complete record of
-        // what this run produced. It stays.
+        // The outputs are incomplete, so the journal is the only complete record. It stays.
         return Err(e);
     }
-    // Everything the run produces is on disk, so the salvage copies have nothing left to
-    // say: they exist only while a run is in flight, or after one died.
     journal.discard();
 
+    let flagged = summary
+        .results
+        .iter()
+        .filter(|r| r.outcome == types::Outcome::Success && r.grid.is_some())
+        .count()
+        - collapsed.n_clean;
     crate::outln!(
-        "[logan-walker] {}/{} accessions reconstructed",
-        summary.success, summary.total
+        "[logan-walker] {}/{} accessions reconstructed; {} in the alignment as {} haplotype(s), \
+         {} flagged, {} unplaced",
+        summary.results.iter().filter(|r| r.haplotype.is_some()).count(),
+        summary.total,
+        collapsed.n_clean,
+        collapsed.haps.len(),
+        flagged,
+        summary.results.iter().filter(|r| r.outcome == types::Outcome::Unplaced).count(),
     );
     for line in decision_lines(&summary.results, args.cfg.subgraph_nodes_per_base_guard) {
         crate::outln!("{line}");
     }
 
-    // Per-accession failures are collected rather than propagated, which is what lets one bad
-    // accession not sink a 10,000-accession shard. The cost is that a run where *every*
-    // accession failed would otherwise write a 0-byte FASTA and exit 0, which any scheduler
-    // reads as a good shard. Outputs are already written above, so they stay on disk for
-    // inspection.
+    // Outputs are written above whatever the verdict, so they stay on disk for inspection.
     verdict
 }
 
 #[cfg(test)]
 mod flag_tests {
-    use super::{error, parse_args, Args, USAGE};
+    use super::{
+        derived, error, origin_label, origin_paths, parse_args, resolve_outputs, Args, Want, USAGE,
+    };
+    use std::path::PathBuf;
 
     fn args(extra: &[&str]) -> error::Result<Args> {
-        let mut v: Vec<String> = ["-a", "SRR1", "-q", "q.fa"].iter().map(|s| s.to_string()).collect();
+        let mut v: Vec<String> =
+            ["-a", "SRR1", "--ref", "q.fa", "-o", "out/x.fasta"].iter().map(|s| s.to_string()).collect();
         v.extend(extra.iter().map(|s| s.to_string()));
         parse_args(&v)
     }
 
     /// Every long flag the usage text advertises must actually be accepted.
     ///
-    /// `parse_args` is a hand-written match over about 40 spellings and nothing checked that
-    /// the match and the help agree. A mutant parser that swapped `--min-vaf` with
-    /// `--min-cov`, inverted `--prefer-majority`, ignored `--emit-vcf` and skipped unknown
-    /// flags passed the entire suite. This test is self-maintaining: a flag added to USAGE
-    /// but not to the parser fails here without anyone remembering to extend a list.
+    /// `parse_args` is a hand-written match and nothing else checks that it and the help
+    /// agree. Self-maintaining: a flag added to USAGE but not to the parser fails here.
     #[test]
     fn every_flag_in_the_usage_text_is_accepted() {
         // Flags that need a value get a plausible one; the rest are bare.
@@ -1226,15 +1561,15 @@ mod flag_tests {
                 "--min-abund" | "--prune-min-abund" => Some("5"),
                 "--max-alts" | "--max-alt-indel" | "--alt-max-detour" | "--hops"
                 | "--min-shared-kmers" | "--max-size-mb" | "-w" | "--workers"
-                | "--fetch-workers" | "-t" | "--threads" | "-k" | "--graph-k"
-                | "--fetch-attempts" | "--fetch-timeout" => Some("2"),
-                "--subgraph-nodes-per-base-guard" => Some("3"),
+                | "--fetch-workers" | "-t" | "--threads" | "-k"
+                | "--fetch-attempts" | "--fetch-timeout" | "--max-internal-stops" => Some("2"),
+                "--genetic-code" => Some("11"),
                 "--graphaligner-timeout" => Some("60"),
                 "--primary-metric" => Some("matched"),
                 "-a" | "--accession" => Some("SRR1"),
-                "-l" | "--accession-list" | "-q" | "--query" | "-o" | "--out-dir"
-                | "-f" | "--out-fasta" | "--scratch-dir" | "--unitigs-cache"
-                | "--graphaligner" | "--walker-bin" => Some("x"),
+                "--input" | "--accession-list" | "--ref" | "--query" | "-o" | "--output"
+                | "--scratch-dir" | "--unitigs-cache" | "--graphaligner" | "--vcf-dir"
+                | "--spool-dir" | "--grid-ref" => Some("x"),
                 _ => None,
             }
         };
@@ -1246,7 +1581,8 @@ mod flag_tests {
             if !flag.starts_with("--")
                 || flag.len() < 4
                 || flag.contains('<')
-                || matches!(flag, "--help" | "--version")
+                // `--flag` and `--flag=<FILE>` are prose in the OUTPUT section, not flags.
+                || matches!(flag, "--help" | "--version" | "--flag" | "--flag=")
             {
                 continue;
             }
@@ -1264,18 +1600,145 @@ mod flag_tests {
         assert!(checked > 25, "expected to exercise most of the flags, saw {checked}");
     }
 
-    /// The other half: a flag the parser does not know must be refused, not ignored. The
-    /// mutant accepted `--emit-vfc` and exited 0 having silently written no VCF.
+    /// The other half: a flag the parser does not know must be refused, not ignored.
     #[test]
     fn an_unknown_flag_is_refused() {
-        let err = match args(&["--emit-vfc"]) {
+        let err = match args(&["--vcf-dri", "x"]) {
             Err(e) => e,
             Ok(_) => panic!("a misspelled flag must not be accepted"),
         };
         assert!(
-            matches!(&err, error::Error::Usage(m) if m.contains("unknown flag --emit-vfc")),
+            matches!(&err, error::Error::Usage(m) if m.contains("unknown flag --vcf-dri")),
             "a misspelled flag must not be ignored, got {err:?}"
         );
+    }
+
+    /// A flag 0.1.x took is refused with what replaced it, not as a typo.
+    #[test]
+    fn a_removed_flag_names_its_replacement() {
+        for (flag, needs_value, instead) in [
+            ("-f", true, "--reconstructed"),
+            ("--out-fasta", true, "--reconstructed"),
+            ("--out-dir", true, "-o <FILE>"),
+            ("--emit-alts", false, "--alts"),
+            ("--no-emit-alts", false, "--alts"),
+            ("--emit-vcf", false, "--vcf-dir"),
+            ("--no-emit-vcf", false, "--vcf-dir"),
+            ("--emit-snv-table", false, "--snv-table"),
+            ("--no-emit-snv-table", false, "--snv-table"),
+            ("--summary-seqs", false, "--accession-table"),
+            ("--no-summary-seqs", false, "--accession-table"),
+        ] {
+            let mut argv = vec![flag];
+            if needs_value {
+                argv.push("x");
+            }
+            match args(&argv) {
+                Err(error::Error::Usage(m)) => {
+                    assert!(m.starts_with(&format!("{flag} was removed in 0.2.0")), "{m}");
+                    assert!(m.contains(instead), "{flag}: {m}");
+                }
+                other => panic!("{flag}: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+
+    /// An on-request output's path may be left out, and leaving it out must not swallow the
+    /// flag that follows.
+    #[test]
+    fn an_optional_output_takes_a_path_or_none() {
+        let a = args(&["--accession-table", "--alts", "--allow-empty"]).unwrap();
+        assert_eq!((a.accession_table, a.alts, a.allow_empty), (Want::Derived, Want::Derived, true));
+        let a = args(&["--accession-table", "t.tsv", "--alts=a.fa", "--bubbles"]).unwrap();
+        assert_eq!(a.accession_table, Want::Named(PathBuf::from("t.tsv")));
+        assert_eq!(a.alts, Want::Named(PathBuf::from("a.fa")));
+        assert_eq!((a.bubbles, a.flagged), (Want::Derived, Want::No));
+        // A path beginning with a dash needs the `=` form; a bare one is the next flag.
+        let a = args(&["--snv-table=-odd.tsv"]).unwrap();
+        assert_eq!(a.snv_table, Want::Named(PathBuf::from("-odd.tsv")));
+        // `=` works for an ordinary value too, and a switch refuses one.
+        assert_eq!(args(&["--min-cov=0.5"]).unwrap().cfg.min_cov, 0.5);
+        assert!(args(&["--offline=yes"]).is_err());
+        // The old and new spellings of the two inputs.
+        for spelling in ["--input", "-i", "-l", "--accession-list"] {
+            let a = parse_args(&[spelling.to_string(), "l.txt".to_string()]).unwrap();
+            assert_eq!(a.accession_list, Some(PathBuf::from("l.txt")), "{spelling}");
+        }
+        let a = parse_args(&["-q", "a", "--query", "b", "-r", "c", "--ref", "d"].map(String::from)).unwrap();
+        assert_eq!(a.query.len(), 4);
+    }
+
+    #[test]
+    fn derived_names_replace_the_final_extension() {
+        let d = |out: &str, word: &str, ext: &str| derived(std::path::Path::new(out), word, ext);
+        assert_eq!(d("out/x.fasta", "summary", "json"), PathBuf::from("out/x.summary.json"));
+        assert_eq!(d("x.msa.fasta", "accessions", "tsv"), PathBuf::from("x.msa.accessions.tsv"));
+        assert_eq!(d("noext", "summary", "json"), PathBuf::from("noext.summary.json"));
+    }
+
+    #[test]
+    fn outputs_are_derived_from_o_unless_named() {
+        let o = resolve_outputs(&args(&["--accession-table", "--alts", "elsewhere/a.fa"]).unwrap()).unwrap();
+        assert_eq!(o.msa, PathBuf::from("out/x.fasta"));
+        assert_eq!(o.summary, Some(PathBuf::from("out/x.summary.json")));
+        let quiet = resolve_outputs(&args(&["--no-summary", "--bubbles", "out/x.summary.json"]).unwrap()).unwrap();
+        assert_eq!(quiet.summary, None, "and its name is free for another output");
+        assert_eq!(o.partial, PathBuf::from("out/x.partial.fasta"));
+        assert_eq!(o.journal, PathBuf::from("out/x.journal.jsonl"));
+        assert_eq!(o.accession_table, Some(PathBuf::from("out/x.accessions.tsv")));
+        assert_eq!(o.alts, Some(PathBuf::from("elsewhere/a.fa")));
+        assert_eq!(o.written(), ["alignment", "accession_table", "alts"]);
+        assert_eq!((o.per_accession, o.flagged, o.bubbles, o.vcf_dir), (None, None, None, None));
+    }
+
+    #[test]
+    fn an_unusable_o_and_colliding_outputs_are_usage_errors() {
+        let refused = |argv: &[&str], needle: &str| {
+            let v: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            match parse_args(&v).and_then(|a| resolve_outputs(&a)) {
+                Err(error::Error::Usage(m)) => assert!(m.contains(needle), "{argv:?}: {m}"),
+                other => panic!("{argv:?}: {:?}", other.map(|_| ())),
+            }
+        };
+        refused(&["-a", "SRR1", "--ref", "q.fa"], "-o <FILE> is required");
+        refused(&["-o", "dir/"], "must name a file");
+        refused(&["-o", "-"], "must name a file");
+        let here = std::env::temp_dir();
+        refused(&["-o", here.to_str().unwrap()], "must name a file");
+        refused(&["-o", "x.fasta", "--alts", "x.fasta"], "both be written");
+        refused(&["-o", "x.fasta", "--alts", "y", "--flagged", "y"], "both be written");
+        refused(&["-o", "x.fasta", "--bubbles", "x.summary.json"], "both be written");
+        refused(&["-o", "q.fa", "--ref", "q.fa"], "overwrite the input");
+        refused(&["-o", "x.fasta", "--input", "l.txt", "--reconstructed", "l.txt"], "overwrite the input");
+    }
+
+    /// `disassembler walk` hands over a list it resolved from a table; the table is the input
+    /// a derived output could replace, and the walker only knows of it through this.
+    #[test]
+    fn an_output_may_not_replace_what_the_wrapper_read() {
+        let dir = std::env::temp_dir().join(format!("lw-origin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shards = dir.to_str().unwrap().to_string();
+        let refused = |from: &str, extra: &[&str], needle: &str| {
+            let mut a = args(&[&["--input", "/dev/fd/3"], extra].concat()).unwrap();
+            a.accession = None;
+            a.resolved_from = origin_paths(from);
+            match resolve_outputs(&a) {
+                Err(error::Error::Usage(m)) => assert!(m.contains(needle), "{from:?}: {m}"),
+                other => panic!("{from:?}: {:?}", other.map(|_| ())),
+            }
+        };
+        refused("out/x.accessions.tsv", &["--accession-table"], "overwrite the input out/x.accessions.tsv");
+        refused("a.json\nout/x.fasta\n", &[], "-o would overwrite the input");
+        refused(&shards, &["--alts", &format!("{shards}/alts.fa")], "which is read as input");
+
+        let mut a = args(&["--accession-table"]).unwrap();
+        a.resolved_from = origin_paths("-\nelsewhere.tsv");
+        assert!(resolve_outputs(&a).is_ok());
+        assert_eq!(origin_label(&a.resolved_from).unwrap(), "standard input and 1 more");
+        assert_eq!(origin_label(&origin_paths("t.tsv")).unwrap(), "t.tsv");
+        assert_eq!(origin_label(&[]), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Each flag sets the field it names, and the boolean pairs move in opposite
@@ -1295,14 +1758,10 @@ mod flag_tests {
         let a = args(&["--max-size-mb", "1"]).unwrap();
         assert_eq!(a.cfg.max_compressed_bytes, 1024 * 1024);
 
-        // Booleans, both directions, including every flag 0.2.0 added.
+        // Booleans, both directions.
         for (flag, get) in [
             ("prefer-majority", (|c: &crate::config::Config| c.prefer_majority) as fn(&_) -> bool),
-            ("emit-vcf", |c| c.emit_vcf),
-            ("emit-snv-table", |c| c.emit_snv_table),
-            ("emit-alts", |c| c.emit_alts),
             ("indel-alts", |c| c.allow_indel_alts),
-            ("summary-seqs", |c| c.summary_seqs),
             ("rescue-minority", |c| c.rescue_minority),
         ] {
             let on = args(&[&format!("--{flag}")]).unwrap();
@@ -1313,8 +1772,18 @@ mod flag_tests {
 
         let a = args(&["--max-alts", "7"]).unwrap();
         assert_eq!(a.cfg.max_alts, 7);
+        // Two flags one word apart that mean different things.
         let a = args(&["--allow-frameshift-alts"]).unwrap();
-        assert!(a.cfg.allow_frameshift_alts);
+        assert!(a.cfg.allow_frameshift_alts && !a.cfg.allow_frameshifts);
+        let a = args(&["--allow-frameshifts"]).unwrap();
+        assert!(a.cfg.allow_frameshifts && !a.cfg.allow_frameshift_alts);
+
+        let a = args(&["--genetic-code", "4", "--non-coding", "--max-internal-stops", "2",
+                       "--align-aa", "--grid-ref", "wuhan", "--vcf-dir", "v"]).unwrap();
+        assert_eq!((a.cfg.genetic_code, a.cfg.non_coding, a.cfg.max_internal_stops), (4, true, 2));
+        assert!(a.cfg.align_aa);
+        assert_eq!(a.cfg.grid_ref.as_deref(), Some("wuhan"));
+        assert_eq!(a.vcf_dir, Some(PathBuf::from("v")));
     }
 }
 
@@ -1432,17 +1901,12 @@ reference base",
         assert!(decision_lines(&run_of(&[Outcome::NoAnchors]), 0.01).is_empty());
     }
 
-    /// One success no longer excuses an error beside it.
-    ///
-    /// This reverses the rule the walker shipped until 0.2.0, where `check_run` returned `Ok`
-    /// the moment any accession succeeded. Under that rule a 5,000-accession run in which 8
-    /// accessions panicked exited 0, and the only way to notice was to read `records[].status`
-    /// out of the summary by hand.
+    /// A row in the alignment does not excuse an error beside it.
     #[test]
     fn an_error_beside_a_success_is_still_a_failed_run() {
         let r = run_of(&[Outcome::Failed, Outcome::Success, Outcome::NoAnchors]);
         for allow_empty in [false, true] {
-            let e = check_run(&r, allow_empty).unwrap_err();
+            let e = check_run(&r, 1, allow_empty).unwrap_err();
             assert!(matches!(e, Error::SomeErrored { total: 3, success: 1, errors: 1 }), "{e}");
             // Neither 1 nor 3: this run reconstructed something, and a wrapper that wants to
             // keep the output it did get has to be able to tell it from a run that produced
@@ -1465,16 +1929,33 @@ reference base",
             Outcome::SubgraphTooLarge,
         ]);
         for allow_empty in [false, true] {
-            assert!(check_run(&r, allow_empty).is_ok());
+            assert!(check_run(&r, 1, allow_empty).is_ok());
         }
+    }
+
+    /// The run is judged on its primary output. Accessions that reconstructed and were then
+    /// flagged or unplaced leave the alignment as empty as ones that found nothing.
+    #[test]
+    fn reconstructions_that_never_reach_the_alignment_are_an_empty_run() {
+        let r = run_of(&[Outcome::Success, Outcome::Unplaced, Outcome::NoAnchors]);
+        assert!(matches!(
+            check_run(&r, 0, false),
+            Err(Error::NothingReconstructed { total: 3, errors: 0 })
+        ));
+        assert!(check_run(&r, 0, true).is_ok());
+        // An error beside an empty alignment is exit 1, not 4: nothing was produced.
+        let r = run_of(&[Outcome::Success, Outcome::Failed]);
+        let e = check_run(&r, 0, true).unwrap_err();
+        assert!(matches!(e, Error::NothingReconstructed { total: 2, errors: 1 }));
+        assert_eq!(e.exit_code(), 1);
     }
 
     #[test]
     fn allow_empty_accepts_a_run_that_found_nothing() {
         let r = run_of(&[Outcome::NoAnchors, Outcome::NoPath, Outcome::NoLoganData, Outcome::TooLarge]);
-        assert!(check_run(&r, true).is_ok());
+        assert!(check_run(&r, 0, true).is_ok());
         assert!(matches!(
-            check_run(&r, false),
+            check_run(&r, 0, false),
             Err(Error::NothingReconstructed { total: 4, errors: 0 })
         ));
     }
@@ -1483,7 +1964,7 @@ reference base",
     fn allow_empty_does_not_hide_a_run_where_every_accession_errored() {
         let r = run_of(&[Outcome::Failed, Outcome::Failed]);
         for allow_empty in [false, true] {
-            let e = check_run(&r, allow_empty).unwrap_err();
+            let e = check_run(&r, 0, allow_empty).unwrap_err();
             assert!(matches!(e, Error::AllErrored { total: 2 }));
             assert_eq!(e.exit_code(), 3);
         }
@@ -1492,7 +1973,7 @@ reference base",
     #[test]
     fn allow_empty_does_not_hide_errors_mixed_with_negatives() {
         let r = run_of(&[Outcome::NoAnchors, Outcome::Failed]);
-        let e = check_run(&r, true).unwrap_err();
+        let e = check_run(&r, 0, true).unwrap_err();
         assert!(matches!(e, Error::NothingReconstructed { total: 2, errors: 1 }));
         assert_eq!(e.exit_code(), 1);
     }

@@ -19,10 +19,54 @@ import tempfile
 from pathlib import Path
 
 try:
+    from disassembler import outputs
     from disassembler.cmd import tiler as lms
 except ImportError as e:  # pragma: no cover - environment-dependent
     print(f"SKIP: disassembler.cmd.tiler not importable ({e})")
     sys.exit(0)
+
+
+def tile(out_prefix, write_a2m=True, include_partials=False, **kw):
+    """Run the tiler with `-o <out_prefix>.fasta` and every on-request output at its derived
+    name, so a test can read whichever it needs. Returns the summary dict."""
+    requested = {k: outputs.DERIVE for k in lms.OPTIONAL}
+    if not write_a2m:
+        requested["a2m"] = None
+    paths = outputs.resolve(f"{out_prefix}.fasta", requested, lms.OPTIONAL)
+    return lms.stream_lexicmap_to_msa(paths=paths, include_partials=include_partials, **kw)
+
+
+def records_of(prefix):
+    """The accession table, one dict per accession."""
+    lines = Path(f"{prefix}.accessions.tsv").read_text().splitlines()
+    cols = lines[0].split("\t")
+    out = []
+    for line in lines[1:]:
+        r = dict(zip(cols, line.split("\t")))
+        out.append({
+            "acc": r["accession"], "status": r["status"], "tier": int(r["tier"]),
+            "coverage": float(r["coverage"]), "mean_pident": float(r["mean_pident"]),
+            "hsps_merged": int(r["hsps_merged"]), "n_stops": int(r["n_stops"]),
+            "stop_codons": r["stop_codons"], "indels": r["indels"],
+            "n_conflicts": int(r["n_conflicts"]), "conflict_sites": r["conflict_sites"],
+            "haplotype_id": r["haplotype_id"]})
+    return out
+
+
+def summary_of(prefix):
+    """The summary on disk, with the accession table attached as `records`. The summary
+    itself carries nothing per accession, which this checks every time it is read."""
+    s = json.loads(Path(f"{prefix}.summary.json").read_text())
+    assert "records" not in s, "schema 3 has no records[]"
+    s["records"] = records_of(prefix)
+    return s
+
+
+def rows_of(path):
+    """`[(header, sequence)]` of a FASTA written one sequence per line, reference row left out."""
+    lines = Path(path).read_text().splitlines()
+    pairs = [(lines[i][1:], lines[i + 1]) for i in range(0, len(lines), 2)]
+    return [p for p in pairs if "type=reference" not in p[0]]
 
 
 class TestLexicMapStreamer(unittest.TestCase):
@@ -66,41 +110,138 @@ class TestLexicMapStreamer(unittest.TestCase):
         self.assertFalse(tiling.single_ge_min_cov)
         self.assertFalse(tiling.single_full)
 
-    def test_the_cohort_ledger_is_opt_in_and_matches_the_records(self):
-        """`--cohort-ledger` renders records[] as a TSV, and the two must agree.
-
-        The ledger used to be written unconditionally, which meant every accession was on
-        disk twice once records[] existed. It is kept for Galaxy and for spreadsheets, so
-        when it is asked for it has to carry exactly the same rows.
-        """
-        tsv_path = self.dir_path / "ledger_in.tsv"
+    def test_the_accession_table_has_one_row_per_accession_and_joins_the_alignment(self):
+        tsv_path = self.dir_path / "table_in.tsv"
         tsv_path.write_text(
             "sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
             "SRR001\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n"
             "SRR002\t91.7\t100.0\t1\t12\tATGGCTGAATAA\tATGGTTGAATAA\n"
+            "SRR003\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n"
+            "SRR004\t100.0\t33.3\t1\t4\tATGG\tATGG\n"
         )
-        prefix = str(self.dir_path / "ledger_out")
-        lms.stream_lexicmap_to_msa(ref_path=str(self.ref_fasta), file_path=str(tsv_path),
-                                   out_prefix=prefix, write_ledger=True)
+        prefix = str(self.dir_path / "table_out")
+        tile(ref_path=str(self.ref_fasta), file_path=str(tsv_path), out_prefix=prefix)
 
-        ledger_path = Path(f"{prefix}.cohort_ledger.tsv")
-        self.assertTrue(ledger_path.is_file())
-        lines = ledger_path.read_text().splitlines()
-        header = lines[0].split("\t")
-        rows = [dict(zip(header, l.split("\t"))) for l in lines[1:]]
-        records = {r["acc"]: r for r in
-                   json.loads(Path(f"{prefix}.summary.json").read_text())["records"]}
+        lines = Path(f"{prefix}.accessions.tsv").read_text().splitlines()
+        self.assertEqual(lines[0].split("\t"), list(lms.TABLE_COLUMNS))
+        rows = [dict(zip(lms.TABLE_COLUMNS, l.split("\t"))) for l in lines[1:]]
+        self.assertEqual([r["accession"] for r in rows],
+                         ["SRR001", "SRR002", "SRR003", "SRR004"])
 
-        self.assertEqual(len(rows), len(records))
-        for row in rows:
-            record = records[row["accession"]]
-            self.assertEqual(row["status"], record["status"])
-            self.assertEqual(int(row["tier"]), record["tier"])
-            self.assertEqual(float(row["coverage"]), record["coverage"])
-            self.assertEqual(float(row["mean_pident"]), record["mean_pident"])
-            self.assertEqual(int(row["hsps_merged"]), record["hsps_merged"])
-            self.assertEqual(int(row["n_stops"]), record["n_stops"])
-            self.assertEqual(row["indels"], record["indels"])
+        # Each clean accession names the alignment row it was collapsed into.
+        msa = {h.split()[0]: (h, seq) for h, seq in rows_of(f"{prefix}.fasta")}
+        mine = dict(rows_of(f"{prefix}.accessions.fasta"))
+        mine = {h.split()[0]: seq for h, seq in mine.items()}
+        ids = {r["accession"]: r["haplotype_id"] for r in rows}
+        self.assertEqual(ids["SRR001"], ids["SRR003"])
+        self.assertEqual(ids["SRR001"], "haplotype_00001", "the commoner row ranks first")
+        self.assertEqual(ids["SRR002"], "haplotype_00002")
+        self.assertEqual(ids["SRR004"], "", "a fragment joins no haplotype")
+        for acc in ("SRR001", "SRR002", "SRR003"):
+            self.assertEqual(msa[ids[acc]][1], mine[acc])
+        self.assertIn("count=2", msa["haplotype_00001"][0])
+
+    def test_only_the_alignment_and_its_summary_are_written_by_default(self):
+        from disassembler import cli
+        tsv = self.dir_path / "hits.tsv"
+        tsv.write_text(
+            "sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
+            "SRR001\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n")
+        out = self.dir_path / "made" / "by" / "the_run" / "aln.fasta"
+        rc = cli.main(["tile", "--ref", str(self.ref_fasta), "--input", str(tsv),
+                       "-o", str(out)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()),
+                         ["aln.fasta", "aln.summary.json"])
+        self.assertEqual(out.read_text(),
+                         ">REFERENCE_test_cds len=12 count=1 type=reference\nATGGCTGAATAA\n"
+                         ">haplotype_00001 count=1 freq=1.00000 tag=WT\nATGGCTGAATAA\n")
+        s = json.loads((out.parent / "aln.summary.json").read_text())
+        self.assertEqual(list(s), ["schema", "tool", "inputs", "settings", "run", "discards",
+                                   "cohort"])
+        self.assertEqual(s["schema"], 3)
+
+    def test_each_optional_output_goes_where_it_is_told_or_beside_the_alignment(self):
+        from disassembler import cli
+        tsv = self.dir_path / "hits.tsv"
+        tsv.write_text(
+            "sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
+            "SRR001\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n"
+            "SRR002\t100.0\t50.0\t1\t6\tATGGCT\tATGGCT\n"
+            "SRR003\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGTAGGAATAA\n")
+        d = self.dir_path / "o"
+        named = self.dir_path / "elsewhere" / "table.tsv"
+        rc = cli.main(["tile", "-r", str(self.ref_fasta), "-i", str(tsv), "-o", str(d / "x.fa"),
+                       "--per-accession", "--include-partials", "--catalogue", "--flagged",
+                       "--a2m", "--accession-table", str(named)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(p.name for p in d.iterdir()),
+                         ["x.a2m", "x.accessions.fasta", "x.fa", "x.flagged.fasta",
+                          "x.haplotypes.tsv", "x.summary.json"])
+        self.assertTrue(named.is_file())
+        per_acc = (d / "x.accessions.fasta").read_text().splitlines()
+        self.assertEqual(per_acc[0], ">REFERENCE_test_cds len=12 type=reference")
+        self.assertEqual(per_acc[1], "ATGGCTGAATAA")
+        self.assertEqual([l.split()[0] for l in per_acc[2::2]], [">SRR001", ">SRR002"])
+        self.assertIn("status=CLEAN_PARTIAL", per_acc[4])
+        self.assertIn("flag=PREMATURE_STOPS", (d / "x.flagged.fasta").read_text())
+        self.assertNotIn("sequence",
+                         (d / "x.haplotypes.tsv").read_text().splitlines()[0].split("\t"))
+
+    def test_partials_stay_out_of_the_per_accession_rows_unless_asked(self):
+        tsv = self.dir_path / "hits.tsv"
+        tsv.write_text(
+            "sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
+            "SRR001\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n"
+            "SRR002\t100.0\t50.0\t1\t6\tATGGCT\tATGGCT\n")
+        for partials, want in ((False, ["SRR001"]), (True, ["SRR001", "SRR002"])):
+            prefix = str(self.dir_path / f"p{int(partials)}")
+            s = tile(ref_path=str(self.ref_fasta), file_path=str(tsv), out_prefix=prefix,
+                     include_partials=partials)
+            got = [h.split()[0] for h, _ in rows_of(f"{prefix}.accessions.fasta")]
+            self.assertEqual(got, want)
+            # The collapsed alignment is full-length rows either way.
+            self.assertEqual(len(rows_of(f"{prefix}.fasta")), 1)
+            self.assertEqual(s["settings"]["include_partials"], partials)
+
+    def test_bad_output_arguments_are_usage_errors(self):
+        import contextlib, io as _io
+        from disassembler import cli
+        tsv = self.dir_path / "hits.tsv"
+        tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n")
+        base = ["tile", "--ref", str(self.ref_fasta), "--input", str(tsv)]
+        out = str(self.dir_path / "x.fasta")
+        with contextlib.redirect_stderr(_io.StringIO()):
+            self.assertEqual(cli.main(base + ["-o", str(self.dir_path)]), 2)
+            self.assertEqual(cli.main(base + ["-o", out, "--include-partials"]), 2)
+            self.assertEqual(cli.main(base + ["-o", out, "--a2m", out]), 2)
+            self.assertEqual(cli.main(base + ["-o", str(tsv)]), 2)
+            for gone in (["--out-dir", "d"], ["--cohort-ledger"], ["--no-a2m"],
+                         ["--allow-frameshift-alts"]):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main(base + ["-o", out] + gone)
+                self.assertEqual(cm.exception.code, 2, gone)
+
+    def test_an_empty_alignment_is_exit_1_unless_allowed(self):
+        import contextlib, io as _io
+        from disassembler import cli
+        tsv = self.dir_path / "hits.tsv"
+        # One fragment: tiled, and not a clean full-length row.
+        tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
+                       "SRR001\t100.0\t33.3\t1\t4\tATGG\tATGG\n")
+        base = ["tile", "--ref", str(self.ref_fasta), "--input", str(tsv)]
+        for extra, want in (([], 1), (["--allow-empty"], 0)):
+            out = self.dir_path / f"e{want}.fasta"
+            err = _io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(_io.StringIO()):
+                rc = cli.main(base + ["-o", str(out)] + extra)
+            self.assertEqual(rc, want, err.getvalue())
+            self.assertEqual("--allow-empty" in err.getvalue(), want == 1)
+            # Written either way, holding the reference row alone.
+            self.assertEqual(out.read_text().count(">"), 1)
+            s = json.loads(out.with_suffix(".summary.json").read_text())
+            self.assertEqual(s["run"]["exit_code"], want)
+            self.assertEqual(s["run"]["n_ok"], 0)
 
     def test_end_to_end_streaming(self):
         tsv_content = (
@@ -116,7 +257,7 @@ class TestLexicMapStreamer(unittest.TestCase):
         tsv_path.write_text(tsv_content)
 
         out_prefix = str(self.dir_path / "output")
-        summary = lms.stream_lexicmap_to_msa(
+        summary = tile(
             ref_path=str(self.ref_fasta),
             file_path=str(tsv_path),
             out_prefix=out_prefix
@@ -140,46 +281,18 @@ class TestLexicMapStreamer(unittest.TestCase):
 
         self.assertEqual(summary["cohort"]["multi_hsp_rescued_accessions"], 1)
 
-        self.assertTrue(Path(f"{out_prefix}.clean.msa.fasta").exists())
-        self.assertTrue(Path(f"{out_prefix}.clean.haplotypes.tsv").exists())
-        # Off by default: records[] already carries every one of its rows.
-        self.assertFalse(Path(f"{out_prefix}.cohort_ledger.tsv").exists())
-        # flagged.tsv was a strict subset of the ledger; records[] carries every accession
-        # with its status, so it is gone rather than duplicated a third time.
-        self.assertFalse(Path(f"{out_prefix}.flagged.tsv").exists())
-        # Read records from the file on disk: the returned dict deliberately omits them,
-        # since they are unbounded in the cohort size and stream straight to the summary.
-        on_disk = json.loads(Path(f"{out_prefix}.summary.json").read_text())
+        self.assertTrue(Path(f"{out_prefix}.fasta").exists())
+        self.assertTrue(Path(f"{out_prefix}.haplotypes.tsv").exists())
+        on_disk = summary_of(out_prefix)
         self.assertEqual(len(on_disk["records"]), 5)
 
-        tsv_lines = Path(f"{out_prefix}.clean.haplotypes.tsv").read_text().strip().split("\n")
+        tsv_lines = Path(f"{out_prefix}.haplotypes.tsv").read_text().strip().split("\n")
         header = tsv_lines[0].split("\t")
         class_idx = header.index("mutation_class")
 
         classes = [line.split("\t")[class_idx] for line in tsv_lines[1:]]
         self.assertIn("WT", classes)
         self.assertIn("Missense", classes)
-
-    def test_out_dir_that_does_not_exist_yet_is_a_directory(self):
-        # `--out-dir` was a third spelling of --out-prefix, so `--out-dir out/new` wrote
-        # out/new.clean.msa.fasta beside a directory that was never made.
-        from disassembler import cli
-        tsv = self.dir_path / "hits.tsv"
-        tsv.write_text(
-            "query\tqlen\thits\tsgenome\tsseqid\tqcovGnm\tcls\thsp\tqcovHSP\talenHSP\tpident\tgaps\tqstart\tqend\tsstart\tsend\tqseq\tsseq\n"
-            "test_cds\t12\t1\tSRR002\tu3\t100.0\t1\t1\t100.0\t12\t100.0\t0\t1\t12\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n")
-        out = self.dir_path / "out" / "new"
-        rc = cli.main(["tile", "-q", str(self.ref_fasta), "-f", str(tsv),
-                       "--out-dir", str(out)])
-        self.assertEqual(rc, 0)
-        self.assertTrue(out.is_dir())
-        self.assertTrue(any(p.name.endswith(".clean.msa.fasta") for p in out.iterdir()))
-        self.assertFalse((self.dir_path / "out" / "new.clean.msa.fasta").exists())
-        # -o keeps its prefix meaning.
-        rc = cli.main(["tile", "-q", str(self.ref_fasta), "-f", str(tsv),
-                       "-o", str(self.dir_path / "pfx")])
-        self.assertEqual(rc, 0)
-        self.assertTrue((self.dir_path / "pfx.clean.msa.fasta").exists())
 
     def test_gzip_is_detected_by_content_not_by_name(self):
         # Galaxy hands every dataset over as dataset_<uuid>.dat, compressed or not.
@@ -195,7 +308,7 @@ class TestLexicMapStreamer(unittest.TestCase):
 
         for path in (gzip_named_dat, plain_named_gz):
             with self.subTest(path=path.name):
-                summary = lms.stream_lexicmap_to_msa(
+                summary = tile(
                     ref_path=str(self.ref_fasta),
                     file_path=str(path),
                     out_prefix=str(self.dir_path / path.name),
@@ -220,7 +333,7 @@ class TestLexicMapStreamer(unittest.TestCase):
         p = self.dir_path / "ungrouped.tsv"
         p.write_text(tsv)
         with self.assertRaises(ValueError):
-            lms.stream_lexicmap_to_msa(
+            tile(
                 ref_path=str(self.ref_fasta), file_path=str(p),
                 out_prefix=str(self.dir_path / "ung"),
             )
@@ -228,7 +341,7 @@ class TestLexicMapStreamer(unittest.TestCase):
     def test_empty_stream_does_not_crash(self):
         p = self.dir_path / "empty.tsv"
         p.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n")
-        summary = lms.stream_lexicmap_to_msa(
+        summary = tile(
             ref_path=str(self.ref_fasta), file_path=str(p),
             out_prefix=str(self.dir_path / "emp"),
         )
@@ -256,11 +369,11 @@ class TestLexicMapStreamer(unittest.TestCase):
         p = self.dir_path / "fl.tsv"
         p.write_text(tsv)
 
-        on = lms.stream_lexicmap_to_msa(
+        on = tile(
             ref_path=str(self.ref_fasta), file_path=str(p),
             out_prefix=str(self.dir_path / "fl_on"), full_length_only=True,
         )
-        off = lms.stream_lexicmap_to_msa(
+        off = tile(
             ref_path=str(self.ref_fasta), file_path=str(p),
             out_prefix=str(self.dir_path / "fl_off"), full_length_only=False,
         )
@@ -291,7 +404,7 @@ class TestMalformedInput(unittest.TestCase):
     def _run(self, tsv, prefix):
         p = self.dir_path / f"{prefix}.tsv"
         p.write_text(tsv)
-        return lms.stream_lexicmap_to_msa(
+        return tile(
             ref_path=str(self.ref), file_path=str(p),
             out_prefix=str(self.dir_path / prefix),
         )
@@ -363,7 +476,7 @@ class TestQueryColumn(unittest.TestCase):
     def _run(self, tsv, prefix, **kw):
         p = self.dir_path / f"{prefix}.tsv"
         p.write_text(tsv)
-        return lms.stream_lexicmap_to_msa(
+        return tile(
             ref_path=str(self.ref), file_path=str(p),
             out_prefix=str(self.dir_path / prefix), **kw)
 
@@ -375,7 +488,7 @@ class TestQueryColumn(unittest.TestCase):
         )
         summary = self._run(tsv, "multi", min_coverage=0.5)
         self.assertEqual(summary["run"]["n_records"], 1)
-        hap = (self.dir_path / "multi.clean.haplotypes.tsv").read_text()
+        hap = (self.dir_path / "multi.fasta").read_text()
         self.assertIn("ATGGCT------", hap, "only geneA's half should be tiled")
         self.assertNotIn("TTTTTT", hap, "geneB's bases must not reach geneA's grid")
 
@@ -440,10 +553,10 @@ class TestMutationClassification(unittest.TestCase):
         header = "sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
         p = self.dir_path / f"{prefix}.tsv"
         p.write_text(header + rows)
-        lms.stream_lexicmap_to_msa(
+        tile(
             ref_path=str(self.ref), file_path=str(p),
             out_prefix=str(self.dir_path / prefix), **kw)
-        out = (self.dir_path / f"{prefix}.clean.haplotypes.tsv").read_text().splitlines()
+        out = (self.dir_path / f"{prefix}.haplotypes.tsv").read_text().splitlines()
         cols = out[0].split("\t")
         i = cols.index("mutation_class")
         return [r.split("\t")[i] for r in out[1:]]
@@ -511,13 +624,12 @@ class TestIndels(unittest.TestCase):
         tsv = self.dir_path / f"{name}.tsv"
         tsv.write_text("\n".join(lines) + "\n")
         prefix = str(self.dir_path / name)
-        summary = lms.stream_lexicmap_to_msa(ref_path=str(self.ref), file_path=str(tsv),
+        summary = tile(ref_path=str(self.ref), file_path=str(tsv),
                                              out_prefix=prefix, **kw)
-        # records[] in the summary is the per-accession layer now; cohort_ledger.tsv is an
-        # opt-in rendering of these same rows (--cohort-ledger).
-        on_disk = json.loads(Path(f"{prefix}.summary.json").read_text())
+        # The accession table is the per-accession layer; the summary holds none of it.
+        on_disk = summary_of(prefix)
         ledger = {r["acc"]: r for r in on_disk["records"]}
-        with open(f"{prefix}.clean.haplotypes.tsv") as fh:
+        with open(f"{prefix}.haplotypes.tsv") as fh:
             header = fh.readline().rstrip("\n").split("\t")
             haps = [dict(zip(header, line.rstrip("\n").split("\t"))) for line in fh]
         return summary, ledger, haps, prefix
@@ -567,7 +679,7 @@ class TestIndels(unittest.TestCase):
         self.assertEqual(by_class["InFrameIndel"]["count"], "1")
         self.assertEqual(by_class["InFrameIndel"]["nt_mutations"], "30_31insGCA")
         # The rows are identical (an insertion has no column); the header tells them apart.
-        msa = Path(f"{prefix}.clean.msa.fasta").read_text().split(">")[1:]
+        msa = Path(f"{prefix}.fasta").read_text().split(">")[1:]
         self.assertEqual(len(msa), 3)
         rows = [rec.split("\n", 1)[1].strip() for rec in msa[1:]]
         self.assertEqual(rows[0], rows[1])
@@ -588,7 +700,7 @@ class TestIndels(unittest.TestCase):
         self.assertEqual(summary["cohort"]["clean_unique_haplotypes"], 1)
         self.assertEqual(summary["cohort"]["wildtype_count"], 2)
 
-    def test_allow_frameshift_alts_waives_only_the_frameshift_tier(self):
+    def test_allow_frameshifts_waives_only_the_frameshift_tier(self):
         qseq, sseq = _ins(29, "G")
         stop = CDS60[:30] + "TAG" + CDS60[33:]
         _, ledger, haps, _ = self._run(
@@ -734,7 +846,7 @@ class TestGalaxyDataset(unittest.TestCase):
     def run_with_state(self, state):
         import contextlib
         import io
-        from disassembler.stage import stage_args
+        from disassembler import cli
         if isinstance(state, Exception):
             def fake_state(*a, **k):
                 raise state
@@ -742,8 +854,9 @@ class TestGalaxyDataset(unittest.TestCase):
             def fake_state(*a, **k):
                 return state
         lms.resolve_dataset_state = fake_state
-        ns = stage_args(lms, ref=str(self.ref), dataset="f2db41e1fa331b3e",
-                        out_prefix=str(self.dir / "out") + "/")
+        ns = cli.build_parser().parse_args(
+            ["tile", "--ref", str(self.ref), "-d", "f2db41e1fa331b3e",
+             "-o", str(self.dir / "out" / "gene.fasta"), "--per-accession"])
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             rc = lms.run(ns)
@@ -752,14 +865,13 @@ class TestGalaxyDataset(unittest.TestCase):
     def test_an_ok_dataset_is_read_gzipped_or_not(self):
         rc, err = self.run_with_state("ok")
         self.assertEqual(rc, 0, err)
-        clean = (self.dir / "out" / "gene.clean.accessions.fasta").read_text()
-        self.assertEqual(clean.count(">"), 2)
+        self.assertEqual(len(rows_of(self.dir / "out" / "gene.accessions.fasta")), 2)
 
     def test_a_gzipped_reference(self):
         self.ref.write_bytes(gzip.compress(b">gene\nATGGCTGAATAA\n"))
         rc, err = self.run_with_state("ok")
         self.assertEqual(rc, 0, err)
-        self.assertTrue((self.dir / "out" / "gene.clean.accessions.fasta").is_file())
+        self.assertTrue((self.dir / "out" / "gene.accessions.fasta").is_file())
 
     def test_a_queued_dataset_is_a_temporary_failure_not_a_success(self):
         # Galaxy's own `Dataset.non_ready_states`. `paused` and `deferred` were in this list
@@ -794,11 +906,10 @@ class TestGalaxyDataset(unittest.TestCase):
 
 
 class TestGalaxyApiKeyOrder(unittest.TestCase):
-    """--api-key, then --api-key-file, then $GALAXY_API_KEY: the help's order, and harvest's."""
+    """--api-key, then --api-key-file, then $GALAXY_API_KEY: the help's order."""
 
     def test_order(self):
         import os
-        from disassembler.cmd import harvest
         with tempfile.TemporaryDirectory() as d:
             key_file = Path(d) / "key.txt"
             key_file.write_text("from-file\n")
@@ -807,9 +918,7 @@ class TestGalaxyApiKeyOrder(unittest.TestCase):
             try:
                 self.assertEqual(lms.get_galaxy_api_key("literal", str(key_file)), "literal")
                 self.assertEqual(lms.get_galaxy_api_key(None, str(key_file)), "from-file")
-                self.assertEqual(harvest.get_galaxy_api_key(str(key_file)), "from-file")
                 self.assertEqual(lms.get_galaxy_api_key(None, None), "from-env")
-                self.assertEqual(harvest.get_galaxy_api_key(None), "from-env")
             finally:
                 if old is None:
                     del os.environ["GALAXY_API_KEY"]
@@ -843,8 +952,8 @@ class TestCoverageTakesPrecedence(unittest.TestCase):
             "sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
             f"SRR1\t98.0\t{100.0 * (qend - qstart + 1) / len(CDS60):.1f}\t{qstart}\t{qend}\t{qseq}\t{sseq}\n")
         prefix = str(self.dir_path / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(self.ref), file_path=str(tsv), out_prefix=prefix)
-        on_disk = json.loads(Path(f"{prefix}.summary.json").read_text())
+        tile(ref_path=str(self.ref), file_path=str(tsv), out_prefix=prefix)
+        on_disk = summary_of(prefix)
         return on_disk["records"][0]["status"]
 
     def test_a_fragment_with_a_frameshift_is_a_fragment(self):
@@ -905,8 +1014,8 @@ class TestCoverageIndependentHaplotypes(unittest.TestCase):
                 cov = 100.0 * (qe - qs + 1) / len(ref)
                 fh.write(f"{acc}\t{pid:.2f}\t{cov:.2f}\t{qs}\t{qe}\t{qseq}\t{sseq}\n")
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(ref_fa), file_path=str(tsv), out_prefix=prefix)
-        return json.loads(Path(f"{prefix}.summary.json").read_text())["cohort"]
+        tile(ref_path=str(ref_fa), file_path=str(tsv), out_prefix=prefix)
+        return summary_of(prefix)["cohort"]
 
     def test_coverage_alone_splits_the_old_fields_and_not_the_new_ones(self):
         # The review's fixture: a 600 nt CDS, five full-length wild types, three wild types
@@ -1018,9 +1127,9 @@ class TestMixedHsps(unittest.TestCase):
                 cov = 100.0 * (qe - qs + 1) / len(CDS300)
                 fh.write(f"SRR1\t{pid:.2f}\t{cov:.2f}\t{qs}\t{qe}\t{qseq}\t{sseq}\n")
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(self.ref), file_path=str(tsv),
+        tile(ref_path=str(self.ref), file_path=str(tsv),
                                    out_prefix=prefix, **kw)
-        s = json.loads(Path(f"{prefix}.summary.json").read_text())
+        s = summary_of(prefix)
         return s["records"][0], s
 
     # The bubble branch: 61 reference bases over 120-180, exactly what Logan emits for an
@@ -1046,7 +1155,7 @@ class TestMixedHsps(unittest.TestCase):
                                allow_mixed=True)
         self.assertEqual(rec["status"], "CLEAN_FULL_LENGTH")
         self.assertEqual(rec["n_conflicts"], 1, "waived, not unrecorded")
-        clean = (self.dir / "snv_allowed.clean.accessions.fasta").read_text().splitlines()[1]
+        clean = rows_of(self.dir / "snv_allowed.accessions.fasta")[0][1]
         self.assertEqual(clean[149], "A", "the allele the spanning contig carries")
         self.assertEqual(s["settings"]["allow_mixed"], True)
 
@@ -1098,10 +1207,10 @@ class TestMixedHsps(unittest.TestCase):
 
     def test_the_ledger_carries_the_conflict_sites(self):
         snv = CDS300[:149] + "A" + CDS300[150:]
-        self.run_hsps("ledger", [(1, 300, CDS300, snv), self.BUBBLE], write_ledger=True)
-        rows = (self.dir / "ledger.cohort_ledger.tsv").read_text().splitlines()
-        self.assertEqual(rows[0].split("\t")[-1], "conflict_sites")
-        self.assertEqual(rows[1].split("\t")[-1], "150")
+        self.run_hsps("ledger", [(1, 300, CDS300, snv), self.BUBBLE])
+        rows = (self.dir / "ledger.accessions.tsv").read_text().splitlines()
+        i = rows[0].split("\t").index("conflict_sites")
+        self.assertEqual(rows[1].split("\t")[i - 1:i + 1], ["1", "150"])
 
 
 # Long enough that the floor is the full CONFLICT_MIN_HSP_BP rather than a tenth of the
@@ -1143,9 +1252,9 @@ class TestShortHspsCannotRaiseAConflictAlone(unittest.TestCase):
                 cov = 100.0 * (qe - qs + 1) / len(ref)
                 fh.write(f"SRR1\t{pid:.2f}\t{cov:.2f}\t{qs}\t{qe}\t{qseq}\t{sseq}\n")
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(ref_path), file_path=str(tsv),
+        tile(ref_path=str(ref_path), file_path=str(tsv),
                                    out_prefix=prefix, **kw)
-        return json.loads(Path(f"{prefix}.summary.json").read_text())["records"][0]
+        return summary_of(prefix)["records"][0]
 
     def ef1a_shape(self, ref):
         """A spanning HSP that starts at 25, and two fragments over 1-64 that differ at 24."""
@@ -1198,7 +1307,10 @@ class TestShortHspsCannotRaiseAConflictAlone(unittest.TestCase):
         rows = self.ef1a_shape(CDS1500)
         a = self.run_hsps("seq_on", CDS1500, rows)
         b = self.run_hsps("seq_off", CDS1500, rows, min_conflict_hsp_bp=0)
-        self.assertEqual(a["seq_sha256"], b["seq_sha256"])
+        def row(name):   # wherever its tier put it
+            return (rows_of(self.dir / f"{name}.accessions.fasta")
+                    + rows_of(self.dir / f"{name}.flagged.fasta"))[0][1]
+        self.assertEqual(row("seq_on"), row("seq_off"))
         self.assertEqual(a["coverage"], b["coverage"])
 
 
@@ -1234,9 +1346,9 @@ class TestIndelsAcrossOverlappingHsps(unittest.TestCase):
             for pid, qs, qe, q, s in rows:
                 fh.write(f"SRR1\t{pid:.2f}\t{100.0*(qe-qs+1)/len(ref):.2f}\t{qs}\t{qe}\t{q}\t{s}\n")
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(ref_fa), file_path=str(tsv),
+        tile(ref_path=str(ref_fa), file_path=str(tsv),
                                    out_prefix=prefix, **kw)
-        return json.loads(Path(f"{prefix}.summary.json").read_text())["records"][0]
+        return summary_of(prefix)["records"][0]
 
     def deletion_in_both_contigs(self):
         """One 1-nt deletion at reference 71, carried by two overlapping contigs."""
@@ -1316,11 +1428,11 @@ class TestGeneticCodeAndReferenceChecks(unittest.TestCase):
                 fh.write(f"SRR{i}\t{pid:.2f}\t{100.0*(qe-qs+1)/len(ref):.2f}"
                          f"\t{qs}\t{qe}\t{qseq}\t{sseq}\n")
         prefix = str(self.dir / name)
-        s = lms.stream_lexicmap_to_msa(ref_path=str(ref_fa), file_path=str(tsv),
+        s = tile(ref_path=str(ref_fa), file_path=str(tsv),
                                        out_prefix=prefix, **kw)
-        table = (self.dir / f"{name}.clean.haplotypes.tsv")
+        table = (self.dir / f"{name}.haplotypes.tsv")
         rows = [r.split("\t") for r in table.read_text().splitlines()[1:]] if table.is_file() else []
-        return json.loads(Path(f"{prefix}.summary.json").read_text()), rows
+        return summary_of(prefix), rows
 
     def test_a_reference_with_its_own_stops_is_refused(self):
         # Before: the reference's own stops were counted against every sample, so the whole
@@ -1438,52 +1550,25 @@ class TestReferenceWhitespaceAndNaming(unittest.TestCase):
         tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
                        f"SRR1\t91.7\t100.0\t1\t12\tATGGCTGAATAA\t{stop}\n")
         prefix = str(self.dir / "sp2")
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
-        s = json.loads(Path(f"{prefix}.summary.json").read_text())
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
+        s = summary_of(prefix)
         self.assertEqual(s["discards"]["accessions"]["flagged_premature_stops"], 1)
 
-    def names(self):
-        return [
-            ("../../../victim/lexicmap", "_.._.._victim_lexicmap"),
-            ("/abs/dir/x", "_abs_dir_x"),
-            ("hCoV-19/Wuhan/WIV04/2019|EPI_ISL_402124", "hCoV-19_Wuhan_WIV04_2019|EPI_ISL_402124"),
-            ("A/California/07/2009(H1N1)", "A_California_07_2009(H1N1)"),
-            ("lcl|NC_045512.2_cds_YP_009724390.1_3", "lcl|NC_045512.2_cds_YP_009724390.1_3"),
-        ]
-
-    def test_an_id_that_is_a_path_becomes_one_safe_component(self):
-        for raw, want in self.names():
-            got = lms.file_safe_name(raw)
-            self.assertEqual(got, want, raw)
-            # The property the rest of it rests on: one path component, and not a name that
-            # resolves to the directory itself or its parent.
-            self.assertNotIn("/", got)
-            self.assertNotIn("\\", got)
-            self.assertNotIn(got, (".", "..", ""))
-        self.assertEqual(len(lms.file_safe_name("x" * 300)), 200)
-        # Nothing usable left: the caller falls back to the file stem, then to "tiler".
-        self.assertEqual(lms.file_safe_name("..."), "")
-        self.assertEqual(lms.file_safe_name(".."), "")
-        # Separators alone still leave a usable, harmless component.
-        self.assertEqual(lms.file_safe_name("/"), "_")
-
-    def test_outputs_stay_inside_the_output_directory(self):
-        # The crafted id used to write all twelve outputs into a directory elsewhere, and
-        # because the cohort files are opened before the table is checked, even a failing run
-        # truncated whatever was already there.
+    def test_a_record_id_never_names_a_file(self):
+        # 0.1.x built output paths from the record id, which a crafted id could point
+        # anywhere. Outputs are named by -o alone now; the id only appears inside them.
         outside = self.dir / "victim"
         outside.mkdir()
-        out = self.dir / "sandbox" / "out"
         fa = self.dir / "evil.fasta"
         fa.write_text(">../../victim/lexicmap\nATGGCTGAATAA\n")
         tsv = self.dir / "evil.tsv"
         tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
                        "SRR1\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n")
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv),
-                                   out_prefix=str(out) + "/")
+        out = self.dir / "sandbox" / "out"
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=str(out / "x"))
         self.assertEqual(list(outside.iterdir()), [], "nothing may be written outside")
-        self.assertTrue(any(out.iterdir()))
-        self.assertTrue((out / "_.._victim_lexicmap.summary.json").is_file())
+        self.assertTrue(all(p.name.startswith("x.") for p in out.iterdir()))
+        self.assertIn(">REFERENCE_../../victim/lexicmap ", (out / "x.fasta").read_text())
 
     def test_a_gisaid_style_id_no_longer_stops_the_run(self):
         fa = self.dir / "gisaid.fasta"
@@ -1491,9 +1576,7 @@ class TestReferenceWhitespaceAndNaming(unittest.TestCase):
         tsv = self.dir / "gisaid.tsv"
         tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
                        "SRR1\t100.0\t100.0\t1\t12\tATGGCTGAATAA\tATGGCTGAATAA\n")
-        out = self.dir / "g"
-        s = lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv),
-                                       out_prefix=str(out) + "/")
+        s = tile(ref_path=str(fa), file_path=str(tsv), out_prefix=str(self.dir / "g"))
         self.assertEqual(s["cohort"]["clean_full_length"], 1)
 
 
@@ -1529,9 +1612,9 @@ class TestQuantilesAndRegime(unittest.TestCase):
                 n = int(round(cov * len(ref)))
                 fh.write(f"SRR{i}\t100.00\t{cov*100:.2f}\t1\t{n}\t{ref[:n]}\t{ref[:n]}\n")
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix,
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix,
                                    min_coverage_partial=0.0)
-        return json.loads(Path(f"{prefix}.summary.json").read_text())["cohort"]
+        return summary_of(prefix)["cohort"]
 
     def test_the_regime_call_follows_the_interpolated_median(self):
         c = self.run_covs("two", [0.55, 0.65])
@@ -1547,8 +1630,8 @@ class TestQuantilesAndRegime(unittest.TestCase):
         tsv = self.dir / "none.tsv"
         tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n")
         prefix = str(self.dir / "none")
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
-        c = json.loads(Path(f"{prefix}.summary.json").read_text())["cohort"]
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
+        c = summary_of(prefix)["cohort"]
         self.assertEqual(c["regime"], "no_data")
         self.assertIsNone(c["cov"])
         self.assertIsNone(c["pident"])
@@ -1562,8 +1645,8 @@ class TestQuantilesAndRegime(unittest.TestCase):
         tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
                        f"SRR1\t50.00\t100.00\t1\t60\t{CDS60}\t{alt}\n")
         prefix = str(self.dir / "low")
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
-        c = json.loads(Path(f"{prefix}.summary.json").read_text())["cohort"]
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
+        c = summary_of(prefix)["cohort"]
         self.assertEqual(c["regime"], "divergent")
         self.assertIn("--min-pident", c["regime_warning"])
         self.assertIsNone(c["pident"], "no HSP was tiled, so there is no identity to report")
@@ -1619,9 +1702,9 @@ class TestFrameSpanAndCoverageGates(unittest.TestCase):
                 fh.write(f"{acc}\t{pid:.2f}\t{100.0*(qe-qs+1)/len(ref):.2f}"
                          f"\t{qs}\t{qe}\t{qseq}\t{sseq}\n")
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv),
+        tile(ref_path=str(fa), file_path=str(tsv),
                                    out_prefix=prefix, **kw)
-        return json.loads(Path(f"{prefix}.summary.json").read_text())
+        return summary_of(prefix)
 
     def test_an_accession_with_nothing_tiled_is_a_fragment_at_any_threshold(self):
         # With both coverage gates at 0, which the Galaxy wrapper allows, an accession
@@ -1629,22 +1712,23 @@ class TestFrameSpanAndCoverageGates(unittest.TestCase):
         # a WT_partial haplotype counted in the frequencies and the entropy.
         alt = "".join("A" if c != "A" else "C" for c in CDS60)
         s = self.run_hits("nothing", CDS60, [("SRR1", 20.0, 1, 60, CDS60, alt)],
-                          min_coverage=0.0, min_coverage_partial=0.0)
+                          min_coverage=0.0, min_coverage_partial=0.0, include_partials=True)
         rec = s["records"][0]
         self.assertEqual(rec["status"], "LOW_COVERAGE_FRAGMENT")
         self.assertEqual(rec["coverage"], 0.0)
         self.assertEqual(s["cohort"]["clean_full_length"], 0)
         self.assertEqual(s["cohort"]["clean_partial"], 0)
-        clean = (self.dir / "nothing.clean_expanded.accessions.fasta").read_text()
+        clean = (self.dir / "nothing.accessions.fasta").read_text()
         self.assertNotIn("-" * 60, clean, "an all-gap row is not a clean sequence")
 
     def test_require_full_length_is_the_gate_that_min_cov_partial_is_checked_against(self):
         # `--require-full-length --min-cov-partial 0.9` is well formed, because the
         # tier 1 gate is 1.0, but the check compared against --min-cov and refused it.
-        from disassembler.stage import stage_args
+        from disassembler import cli
         import contextlib, io as _io
-        ns = stage_args(lms, ref="x", file="y", require_full_length=True,
-                        min_cov=0.8, min_cov_partial=0.9)
+        ns = cli.build_parser().parse_args(
+            ["tile", "--ref", "x", "--input", "y", "-o", str(self.dir / "z.fasta"),
+             "--require-full-length", "--min-cov", "0.8", "--min-cov-partial", "0.9"])
         err = _io.StringIO()
         with contextlib.redirect_stderr(err):
             rc = lms.run(ns)
@@ -1686,9 +1770,9 @@ class TestRowLoopAndOutputs(unittest.TestCase):
         tsv = self.dir / f"{name}.tsv"
         tsv.write_text(text)
         prefix = str(self.dir / name)
-        lms.stream_lexicmap_to_msa(ref_path=str(self.ref), file_path=str(tsv),
+        tile(ref_path=str(self.ref), file_path=str(tsv),
                                    out_prefix=prefix, **kw)
-        return json.loads(Path(f"{prefix}.summary.json").read_text())
+        return summary_of(prefix)
 
     def test_max_records_finishes_the_accession_it_is_in_the_middle_of(self):
         # The limit was tested after a row joined the open block and the partial block
@@ -1770,13 +1854,13 @@ class TestRowLoopAndOutputs(unittest.TestCase):
     def test_a_rerun_without_a2m_does_not_leave_the_old_one(self):
         text = self.HEADER + self.row("SRR1", 1, 60)
         self.run_text("rerun", text)
-        a2m = self.dir / "rerun.clean.a2m"
+        a2m = self.dir / "rerun.a2m"
         self.assertTrue(a2m.is_file())
         first = a2m.read_text()
         self.run_text("rerun", text + self.row("SRR2", 1, 60, CDS60[:30] + CDS60[30:]),
                       write_a2m=False)
         self.assertFalse(a2m.is_file(),
-                         f"the previous run's A2M survived a --no-a2m rerun:\n{first[:80]}")
+                         f"the previous run's A2M survived a rerun without --a2m:\n{first[:80]}")
 
 
 class TestStreamHandling(unittest.TestCase):
@@ -1830,7 +1914,7 @@ class TestStreamHandling(unittest.TestCase):
         sys.stdin = _io.TextIOWrapper(buf, encoding="utf-8")
         try:
             with contextlib.redirect_stdout(_io.StringIO()):
-                lms.stream_lexicmap_to_msa(ref_path=str(self.ref), file_path="-",
+                tile(ref_path=str(self.ref), file_path="-",
                                            out_prefix=str(self.dir / "in"))
             import gc
             gc.collect()
@@ -1931,8 +2015,8 @@ class TestIndelProteinChanges(unittest.TestCase):
         tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
                        f"SRR1\t97.62\t100.00\t1\t126\t{CDS126}\t{row}\n")
         prefix = str(self.dir / "cds126")
-        lms.stream_lexicmap_to_msa(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
-        rows = (self.dir / "cds126.clean.haplotypes.tsv").read_text().splitlines()
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
+        rows = (self.dir / "cds126.haplotypes.tsv").read_text().splitlines()
         cols = rows[0].split("\t")
         rec = dict(zip(cols, rows[1].split("\t")))
         self.assertEqual(rec["mutation_class"], "InFrameIndel")
@@ -1958,85 +2042,18 @@ class TestSharedHelpers(unittest.TestCase):
             self.assertEqual(got, want, f"n={n}")
         self.assertIsNone(summary_io.quantiles_from_counts(Counter()))
 
-    def test_one_galaxy_api_key_implementation(self):
-        # `get_galaxy_api_key` existed in both harvest and the tiler and had drifted.
-        # harvest's copy took no api_key argument, so --api-key was honoured by one command
-        # and quietly ignored by the other.
-        from disassembler.cmd import harvest as hv
-        from disassembler import galaxy
-        self.assertIs(lms.get_galaxy_api_key.__wrapped__
-                      if hasattr(lms.get_galaxy_api_key, "__wrapped__")
-                      else galaxy.api_key, galaxy.api_key)
-        with tempfile.TemporaryDirectory() as d:
-            kf = Path(d) / "key.txt"
-            kf.write_text("from-the-file\n")
-            env = os.environ.get("GALAXY_API_KEY")
-            os.environ["GALAXY_API_KEY"] = "from-the-env"
-            try:
-                # The named file beats the environment, in both commands.
-                self.assertEqual(lms.get_galaxy_api_key(None, str(kf)), "from-the-file")
-                self.assertEqual(hv.get_galaxy_api_key(str(kf)), "from-the-file")
-                # And an explicit key beats everything, in both.
-                self.assertEqual(lms.get_galaxy_api_key("literal", str(kf)), "literal")
-                self.assertEqual(hv.get_galaxy_api_key(str(kf), "literal"), "literal")
-            finally:
-                if env is None:
-                    del os.environ["GALAXY_API_KEY"]
-                else:
-                    os.environ["GALAXY_API_KEY"] = env
-
     def test_one_message_for_a_missing_binary(self):
-        # Four hand-written strings. `sieve` said "put it on PATH" without naming the
-        # file it looks for, so a user who installed something called
-        # `kmer-diversity-sieve` still failed, and the composites exited 1 where the stages
-        # exited 127.
         from disassembler.resolve import not_found_message, EX_TOOL_NOT_FOUND
-        msg = not_found_message("sieve", "from-lexicmap")
-        self.assertTrue(msg.startswith("from-lexicmap: "))
+        msg = not_found_message("sieve")
+        self.assertTrue(msg.startswith("l1_pipeline_serial not found"))
         self.assertIn("l1_pipeline_serial", msg)
         self.assertIn("DISASSEMBLER_SIEVE_BIN", msg)
         self.assertIn("--sieve-bin", msg)
         self.assertIn("make serial", msg)
         self.assertEqual(EX_TOOL_NOT_FOUND, 127)
-        walker = not_found_message("walker", "reconstruct")
+        walker = not_found_message("walker")
         self.assertIn("logan-walker", walker)
         self.assertIn("DISASSEMBLER_WALKER_BIN", walker)
-
-    def test_a_missing_sieve_exits_127_from_the_stage_and_the_composite(self):
-        # The composite exited 1 where the stage it wraps exits 127, so a caller could not
-        # tell "the tool is missing" from "the data was bad" by status alone.
-        # `resolve_sieve` is patched rather than pointed at a bad path, because it falls
-        # through an unusable --sieve-bin to PATH and then to the checkout, and this machine
-        # has the binary built.
-        import contextlib, io as _io
-        from disassembler.stage import stage_args
-        from disassembler.cmd import sieve as sv
-        from disassembler.cmd import pipe_from_lexicmap as pfl
-        with tempfile.TemporaryDirectory() as d:
-            fa = Path(d) / "q.fasta"
-            fa.write_text(f">q\n{CDS60}\n")
-            tsv = Path(d) / "hits.tsv"
-            tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n")
-            real = (sv.resolve_sieve, pfl.resolve_sieve)
-            sv.resolve_sieve = pfl.resolve_sieve = lambda *a, **k: None
-            try:
-                for mod, ns, name in (
-                    (sv, stage_args(sv, input=str(fa), output=str(Path(d) / "o.fa"),
-                                    min_len=10), "sieve"),
-                    (pfl, stage_args(pfl, ref=str(fa), file=str(tsv),
-                                     out_dir=str(Path(d) / "out"), sieve=True),
-                     "from-lexicmap"),
-                ):
-                    err = _io.StringIO()
-                    with contextlib.redirect_stdout(_io.StringIO()), \
-                         contextlib.redirect_stderr(err):
-                        rc = mod.run(ns)
-                    self.assertEqual(rc, 127, f"{name}: {err.getvalue()}")
-                    self.assertIn("l1_pipeline_serial", err.getvalue(), name)
-                    self.assertIn("DISASSEMBLER_SIEVE_BIN", err.getvalue(), name)
-            finally:
-                sv.resolve_sieve, pfl.resolve_sieve = real
-
 
 if __name__ == "__main__":
     unittest.main()

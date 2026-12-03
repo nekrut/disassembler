@@ -184,7 +184,7 @@ impl Scratch {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
-                    return Err(Error::Usage(format!(
+                    return Err(Error::Input(format!(
                         "cannot create a scratch directory in {}: {e}. Pass --scratch-dir \
                          <DIR> to use another",
                         base.display()
@@ -192,7 +192,7 @@ impl Scratch {
                 }
             }
         }
-        Err(Error::Usage(format!(
+        Err(Error::Input(format!(
             "could not find a free scratch directory name in {}",
             base.display()
         )))
