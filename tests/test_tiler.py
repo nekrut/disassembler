@@ -160,6 +160,7 @@ class TestLexicMapStreamer(unittest.TestCase):
         self.assertEqual(list(s), ["schema", "tool", "inputs", "settings", "run", "discards",
                                    "cohort"])
         self.assertEqual(s["schema"], 3)
+        self.assertEqual(s["tool"]["name"], "tile")
 
     def test_each_optional_output_goes_where_it_is_told_or_beside_the_alignment(self):
         from disassembler import cli

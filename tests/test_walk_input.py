@@ -234,6 +234,7 @@ class TestAgainstTheWalker(WalkCase):
         rows = (self.dir / "f.accessions.tsv").read_text().splitlines()
         self.assertEqual([row.split("\t")[0] for row in rows[1:]], ["SRR1", "SRR2"])
         summary = json.loads((self.dir / "f.summary.json").read_text())
+        self.assertEqual(summary["tool"]["name"], "walk")
         self.assertEqual(summary["tool"]["disassembler"], __version__)
         self.assertEqual(summary["inputs"]["source"]["n_requested"], 2)
         self.assertNotIn("/dev/fd", r.stderr)

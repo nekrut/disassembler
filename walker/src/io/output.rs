@@ -535,7 +535,8 @@ pub struct RunInfo<'a> {
 
 fn write_tool(w: &mut impl Write, run: &RunInfo) -> Result<()> {
     writeln!(w, "  \"tool\": {{")?;
-    writeln!(w, "    \"name\": \"logan-walker\",")?;
+    // The tool as the suite names it, also when the binary is run on its own.
+    writeln!(w, "    \"name\": \"walk\",")?;
     writeln!(w, "    \"version\": \"{}\",", env!("CARGO_PKG_VERSION"))?;
     // Set by `disassembler walk`; null when the binary is run on its own.
     match std::env::var("DISASSEMBLER_VERSION") {

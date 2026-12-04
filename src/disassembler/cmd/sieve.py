@@ -5,7 +5,8 @@ sketch 256; the binary's own defaults target whole-genome archives). See docs/si
 
 It thins and does nothing else: no length or gap gate unless asked for, and no reference. A
 leading reference row, as `tile` and `walk` write it, is passed through untouched and never
-absorbs a real row.
+absorbs a real row. Their wild-type row is sieved like any other and written whether or not
+it is promoted.
 
 Novelty is judged across the whole input and exact duplicates are dropped first. Both are the
 wrapper's choice, not the binary's default: `--month-partition` and `--no-dedup` hand each
@@ -19,6 +20,7 @@ import collections
 import re
 import shutil
 import signal
+import string
 import subprocess
 import sys
 import tempfile
@@ -55,6 +57,14 @@ def is_reference_row(header: str) -> bool:
     return bool(_REFERENCE_ROW.match(header))
 
 
+# The wild-type row of the same alignments: the haplotype identical to the reference.
+_WILDTYPE_ROW = re.compile(r">haplotype_\d+\s(.*\s)?tag=WT(\s|$)")
+
+
+def is_wildtype_row(header: str) -> bool:
+    return bool(_WILDTYPE_ROW.match(header))
+
+
 # As the binary reads it: the field after the header's first `|`, when it opens with a date.
 _MONTH = re.compile(r"[^|]*\|([0-9]{4})-([0-9]{2})")
 
@@ -79,13 +89,14 @@ def describe_rc(rc: int, what: str) -> tuple:
     return rc, f"{what} exited {rc}"
 
 
-def stage_input(src: Path, dst: Path, months=None):
+def stage_input(src: Path, dst: Path, months=None, wildtype=None):
     """Copy `src` to `dst` as the plain FASTA the binary needs, minus a leading reference row.
 
     The binary shards its input by byte range, so it cannot read gzip or a pipe; this also
     drops a byte-order mark and whitespace inside sequence lines. Returns
     `(records written, records with no sequence, the reference row's lines or None)`.
-    A `months` counter is given each written record's month (`month_of`).
+    A `months` counter is given each written record's month (`month_of`), and a `wildtype`
+    list the position in `dst` of each wild-type row.
     """
     n = n_empty = 0
     reference, in_ref, has_seq = None, False, True
@@ -98,6 +109,8 @@ def stage_input(src: Path, dst: Path, months=None):
                     reference, in_ref = [line.rstrip("\r\n") + "\n"], True
                     continue
                 in_ref, has_seq = False, False
+                if wildtype is not None and is_wildtype_row(line):
+                    wildtype.append(n)
                 n += 1
                 if months is not None:
                     months[month_of(line)] += 1
@@ -115,6 +128,51 @@ def stage_input(src: Path, dst: Path, months=None):
         if n and not has_seq:
             n_empty += 1
     return n, n_empty, reference
+
+
+def _records(path):
+    """`(header line, sequence)` of each record of a FASTA written here or by the binary."""
+    header, seq = None, []
+    with open(path, encoding="utf-8", newline="\n") as f:
+        for line in f:
+            if line.startswith(">"):
+                if header is not None:
+                    yield header, "".join(seq)
+                header, seq = line.rstrip("\n"), []
+            elif header is not None:
+                seq.append(line.rstrip("\n"))
+    if header is not None:
+        yield header, "".join(seq)
+
+
+# What the binary's `toupper` does to a sequence line.
+_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
+
+
+def write_kept(staged, promoted, keep, fout) -> list:
+    """Write the promoted records, and the staged ones at the positions in `keep`, to `fout`
+    in input order. Returns the ids of the ones in `keep` the binary had not promoted.
+
+    The binary emits what it read in the order it read it, sequences upper-cased on one line,
+    so one walk down both files says which staged record each promoted one is. `promoted` is
+    None when the binary wrote nothing.
+    """
+    restored = []
+    emitted = _records(promoted) if promoted else iter(())
+    pending = next(emitted, None)
+    for i, (header, seq) in enumerate(_records(staged)):
+        seq = seq.translate(_UPPER)
+        if pending == (header, seq):
+            pending = next(emitted, None)
+        elif i in keep:
+            restored.append(header[1:].split(None, 1)[0])
+        else:
+            continue
+        fout.write(f"{header}\n{seq}\n" if seq else f"{header}\n")
+    if pending is not None:
+        raise ValueError(f"the sieve binary promoted a record that is not in its input, in "
+                         f"this order: {pending[0][:80]}")
+    return restored
 
 
 def parse_report(text: str) -> dict:
@@ -150,11 +208,12 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
                 "max_gap_frac": max_gap_frac, "month_partition": month_partition,
                 "dedup": dedup}
     months = collections.Counter() if month_partition else None
+    wildtype = []   # positions of wild-type rows among the staged records
     external = [{"name": "kmer-diversity-sieve",
                  "version": ".".join(map(str, sieve_version(resolved) or ())) or None,
                  "path": str(resolved)}]
 
-    def summarise(status, code, counts, n_in, reference, error=None):
+    def summarise(status, code, counts, n_in, reference, error=None, restored=0):
         # Without --dedup the binary does not count copies: they are just not novel.
         dup = counts.get("duplicates", 0) if dedup else None
         promoted = counts.get("promoted", 0)
@@ -164,8 +223,8 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
             tool=summary_io.tool("sieve", __version__, external),
             inputs={"references": None, "source": summary_io.source("file", str(src), n_in)},
             settings=settings,
-            run=summary_io.run_block(status, started, time.time() - started, n_in, promoted,
-                                     exit_code=code, error=error),
+            run=summary_io.run_block(status, started, time.time() - started, n_in,
+                                     promoted + restored, exit_code=code, error=error),
             discards={"records": {
                 "exact_duplicates": dup,
                 "failed_gates": counts.get("failed_gates", 0),
@@ -173,6 +232,8 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
                 "not_promoted": max(0, counts.get("admitted", 0) - promoted)}},
             cohort={"n_in": n_in, "n_unique": None if dup is None else n_in - dup,
                     "n_promoted": promoted, "reference_row": reference is not None,
+                    # A restored row keeps its place in `discards`: that is the sieve's verdict.
+                    "wildtype_restored": restored if wildtype else None,
                     "dated": dated,
                     "months": None if months is None else len(months) - (None in months)},
         )
@@ -194,7 +255,7 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
     try:
         staged_in, staged_out = work / "in.fasta", work / "promoted.fasta"
         try:
-            n_in, n_empty, reference = stage_input(src, staged_in, months)
+            n_in, n_empty, reference = stage_input(src, staged_in, months, wildtype)
         except (OSError, ValueError) as e:
             return fail(helptext.describe(e))
         if n_empty:
@@ -233,9 +294,10 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
             counts = parse_report(proc.stdout)
             if rc:
                 return fail(why, rc, counts, n_in, reference)
-        n_out = counts.get("promoted", 0)
+        n_promoted = counts.get("promoted", 0)
 
-        if not n_out and not allow_empty:
+        # A wild-type row is written either way, so its presence alone is a result.
+        if not n_promoted and not wildtype and not allow_empty:
             # The previous output, if any, is left as it was.
             gated, short = counts.get("failed_gates", 0), counts.get("no_kmers", 0) + n_empty
             why = ("the input holds no records" if not n_in else
@@ -244,11 +306,18 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
             return fail(f"nothing was promoted: {why}. Pass --allow-empty to accept an "
                         f"empty result.", EX_FAIL, counts, n_in, reference)
 
-        final = outputs.Staged()
+        final, restored = outputs.Staged(), []
         with final.open(out) as fout:
             if reference is not None:
                 fout.writelines(reference)
-            if n_out:
+            if wildtype:
+                try:
+                    restored = write_kept(staged_in, staged_out if n_promoted else None,
+                                          set(wildtype), fout)
+                except ValueError as e:
+                    final.abort()
+                    return fail(str(e), EX_FAIL, counts, n_in, reference)
+            elif n_promoted:
                 with open(staged_out, encoding="utf-8") as fin:
                     shutil.copyfileobj(fin, fout)
         final.commit(remove=outputs.stale(out, paths, {}))
@@ -257,10 +326,15 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+    if restored:
+        print(f"[sieve] the wild-type row ({', '.join(restored)}) was not promoted: kept "
+              f"regardless.", flush=True)
     copies = f"{counts.get('duplicates', 0)} exact duplicates, " if dedup else ""
-    print(f"[✓] sieve: {n_in} -> {n_out} records "
-          f"({copies}{counts.get('failed_gates', 0)} failed a gate) -> {out}", flush=True)
-    summarise("ok", EX_OK, counts, n_in, reference)
+    kept = ", the wild-type row kept" if restored else ""
+    print(f"[✓] sieve: {n_in} -> {n_promoted + len(restored)} records "
+          f"({copies}{counts.get('failed_gates', 0)} failed a gate{kept}) -> {out}",
+          flush=True)
+    summarise("ok", EX_OK, counts, n_in, reference, restored=len(restored))
     return EX_OK
 
 
@@ -272,7 +346,8 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
             "Thin a FASTA or an alignment to a diverse subset with kmer-diversity-sieve at "
             "gene-scale settings. Exact duplicates collapse to their first copy and "
             "near-duplicates to the first of each group, in input order. A leading reference "
-            "row from tile or walk is passed through untouched."
+            "row from tile or walk is passed through untouched, and their wild-type row "
+            "(tag=WT) is always kept."
         ),
     )
     g = p.add_argument_group("input")

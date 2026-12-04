@@ -70,6 +70,62 @@ class TestReferenceRow(unittest.TestCase):
             self.assertFalse(sieve_cmd.is_reference_row(h), h)
 
 
+class TestWildtypeRow(Work):
+    """The wild-type row is written whatever the binary made of it."""
+
+    WT = ">haplotype_00002 count=20 freq=0.25000 tag=WT"
+
+    def test_the_row_tile_and_walk_write_is_recognised_and_nothing_else(self):
+        for h in (self.WT + "\n", ">haplotype_00031 count=12 freq=0.00588 tag=WT"):
+            self.assertTrue(sieve_cmd.is_wildtype_row(h), h)
+        for h in (">haplotype_00001 count=355 freq=0.17402 tag=variant_rank_1 indels=9_10insG\n",
+                  ">REFERENCE_g len=8 count=2 type=reference\n",
+                  ">haplotype_00002 count=20 freq=0.25000 tag=WTX\n",
+                  ">SRR1 tag=WT\n"):
+            self.assertFalse(sieve_cmd.is_wildtype_row(h), h)
+
+    def test_staging_says_where_it_is(self):
+        src, dst, found = self.work / "in.fasta", self.work / "staged.fasta", []
+        src.write_text(">REFERENCE_g len=4 count=3 type=reference\nACGT\n"
+                       ">haplotype_00001 count=2 freq=0.66667 tag=variant_rank_1\nACGA\n"
+                       f"{self.WT}\nACGT\n")
+        sieve_cmd.stage_input(src, dst, None, found)
+        self.assertEqual(found, [1], "counted among the staged records, the reference aside")
+
+    def kept(self, staged, promoted, keep):
+        a, b, out = self.work / "staged.fasta", self.work / "promoted.fasta", io.StringIO()
+        a.write_text(staged)
+        if promoted is not None:
+            b.write_text(promoted)
+        restored = sieve_cmd.write_kept(a, None if promoted is None else b, keep, out)
+        return restored, out.getvalue()
+
+    def test_a_promoted_row_is_written_once_and_the_output_is_the_binarys(self):
+        promoted = f">a x\nACGT\n{self.WT}\nACGA\n"
+        restored, text = self.kept(f">a x\nAC\ngt\n>b\nAAAA\n{self.WT}\nacga\n", promoted, {2})
+        self.assertEqual((restored, text), ([], promoted))
+
+    def test_a_row_the_binary_dropped_goes_back_in_its_place(self):
+        staged = f">a\nACGT\n{self.WT}\nac\nga\n>b\nAAAA\n>c\nCCCC\n"
+        restored, text = self.kept(staged, ">a\nACGT\n>c\nCCCC\n", {1})
+        self.assertEqual(restored, ["haplotype_00002"])
+        self.assertEqual(text, f">a\nACGT\n{self.WT}\nACGA\n>c\nCCCC\n")
+
+    def test_it_is_written_when_nothing_was_promoted(self):
+        restored, text = self.kept(f">a\nACGT\n{self.WT}\nACGA\n", None, {1})
+        self.assertEqual((restored, text), (["haplotype_00002"], f"{self.WT}\nACGA\n"))
+
+    def test_records_alike_in_header_and_sequence_are_told_apart_by_position(self):
+        staged = ">a\nACGT\n>a\nACGT\n>a\nACGA\n"
+        restored, text = self.kept(staged, ">a\nACGT\n>a\nACGA\n", {1})
+        self.assertEqual((restored, text), (["a"], staged))
+
+    def test_output_that_does_not_follow_the_input_is_refused(self):
+        with self.assertRaises(ValueError) as cm:
+            self.kept(">a\nACGT\n>b\nAAAA\n", ">b\nAAAA\n>a\nACGT\n", {0})
+        self.assertIn("not in its input", str(cm.exception))
+
+
 class TestStageInput(Work):
     def stage(self, text=None, data=None):
         src, dst = self.work / "in.dat", self.work / "staged.fasta"
@@ -427,6 +483,74 @@ class TestReferenceRowThroughTheSieve(WithBinary):
         rc, out, _log, _e = self.run_sieve(rows, out_name="ok.fasta", allow_empty=True)
         self.assertEqual(rc, 0)
         self.assertEqual(headers_of(out), [rows[0][0]])
+
+
+class TestWildtypeThroughTheSieve(WithBinary):
+    """The wild-type row survives the two ways the sieve has of dropping it."""
+
+    REF = "REFERENCE_g len={n} count=9 type=reference"
+    WT = "haplotype_00002 count=3 freq=0.33333 tag=WT"
+
+    def test_a_row_that_differs_from_it_by_an_insertion_does_not_take_its_place(self):
+        # An insertion has no column, so the more frequent haplotype's row is the wild type's.
+        ref = self.base
+        rows = [(self.REF.format(n=1500), ref),
+                ("haplotype_00001 count=6 freq=0.66667 tag=variant_rank_1 indels=700_701insG",
+                 ref),
+                (self.WT, ref),
+                ("haplotype_00003 count=1 freq=0.11111 tag=variant_rank_3", self.mutate(ref, 40))]
+        rc, out, log, _e = self.run_sieve(rows)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), [h for h, _ in rows], "every row, in input order")
+        self.assertEqual(out.read_text().splitlines()[5], ref)
+        self.assertIn("the wild-type row (haplotype_00002) was not promoted: kept", log)
+        self.assertIn("3 -> 3 records (1 exact duplicates, 0 failed a gate, the wild-type row "
+                      "kept)", log)
+        s = self.summary(out)
+        self.assertEqual(s["discards"]["records"]["exact_duplicates"], 1, "the sieve's verdict")
+        self.assertEqual((s["cohort"]["n_promoted"], s["cohort"]["wildtype_restored"],
+                          s["run"]["n_ok"]), (2, 1, 3))
+
+    def test_a_near_duplicate_ahead_of_it_does_not_absorb_it(self):
+        # One SNV in 30 kb is well inside the threshold.
+        ref = self.long_base
+        rows = [(self.REF.format(n=30000), ref),
+                ("haplotype_00001 count=6 freq=0.66667 tag=variant_rank_1", self.mutate(ref, 1)),
+                (self.WT, ref),
+                ("haplotype_00003 count=1 freq=0.11111 tag=variant_rank_3", self.mutate(ref, 1))]
+        rc, out, log, _e = self.run_sieve(rows)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(headers_of(out), [h for h, _ in rows[:3]])
+        s = self.summary(out)
+        self.assertEqual(s["discards"]["records"]["not_promoted"], 2)
+        self.assertEqual((s["cohort"]["n_promoted"], s["cohort"]["wildtype_restored"],
+                          s["run"]["n_ok"]), (1, 1, 2))
+
+    def test_a_promoted_wild_type_changes_nothing(self):
+        ref = self.base
+        rows = [("haplotype_00001 count=6 freq=0.66667 tag=variant_rank_1", self.mutate(ref, 40)),
+                (self.WT, ref.lower()),
+                ("haplotype_00003 count=1 freq=0.11111 tag=variant_rank_3", ref)]
+        rc, out, log, _e = self.run_sieve(rows)
+        self.assertEqual(rc, 0, log)
+        self.assertNotIn("wild-type", log)
+        self.assertEqual(out.read_text(), f">{rows[0][0]}\n{rows[0][1]}\n>{self.WT}\n{ref}\n")
+        self.assertEqual(self.summary(out)["cohort"]["wildtype_restored"], 0)
+        # The same rows with no wild type among them go the binary's own way.
+        plain = [(h.replace("tag=WT", "tag=variant_rank_2"), q) for h, q in rows]
+        rc, other, _log, _e = self.run_sieve(plain, out_name="plain.fasta")
+        self.assertEqual(other.read_text(), out.read_text().replace("tag=WT", "tag=variant_rank_2"))
+        self.assertIsNone(self.summary(other)["cohort"]["wildtype_restored"])
+
+    def test_it_is_a_result_when_no_other_row_passes_a_gate(self):
+        rows = [(self.REF.format(n=1500), self.base), (self.WT, self.base),
+                ("haplotype_00003 count=1 freq=0.11111 tag=variant_rank_3",
+                 self.mutate(self.base, 40))]
+        rc, out, log, err = self.run_sieve(rows, min_len=2000)
+        self.assertEqual(rc, 0, log + err)
+        self.assertEqual(headers_of(out), [rows[0][0], self.WT])
+        s = self.summary(out)
+        self.assertEqual((s["discards"]["records"]["failed_gates"], s["run"]["n_ok"]), (2, 1))
 
 
 class TestCli(WithBinary):

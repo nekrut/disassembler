@@ -238,16 +238,8 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
         )));
     }
 
-    // Everything downstream is codon-based, so a frame violation matters. Warn rather than
-    // reject: the walker itself is frame-agnostic, and it is the codon MSA (`disassembler
-    // msa`) that ultimately depends on this.
-    if seq.len() % 3 != 0 {
-        eprintln!(
-            "[warn] {}: length {} is not a multiple of 3; codon analysis downstream expects a CDS",
-            path.display(),
-            seq.len()
-        );
-    }
+    // A length off the codon grid is `grid::build_grid`'s to report: only the grid reference
+    // has a frame, and only without --non-coding.
     let ambiguous = seq.iter().filter(|b| !matches!(b, b'A' | b'C' | b'G' | b'T')).count();
     if ambiguous > 0 {
         eprintln!(
@@ -358,14 +350,6 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
                     "{}: record {record_id:?} has no sequence",
                     path.display()
                 )));
-            }
-            if seq.len() % 3 != 0 {
-                eprintln!(
-                    "[warn] {}: record {record_id:?} length {} is not a multiple of 3; \
-                     codon analysis downstream expects a CDS",
-                    path.display(),
-                    seq.len()
-                );
             }
             let ambiguous = seq
                 .iter()

@@ -61,7 +61,7 @@ written about 23 MB of JSON that nobody reads as JSON.
   "schema": 3,
 
   "tool": {
-    "name": "logan-walker",
+    "name": "walk",                    // stratify | walk | tile | sieve
     "version": "0.2.0",
     "disassembler": "0.2.0",          // null when the binary is run on its own
     "external": [                      // every external program whose version changes results
@@ -104,7 +104,10 @@ written about 23 MB of JSON that nobody reads as JSON.
 
 ### `tool`
 
-What produced this file. `external` carries any program whose version changes the result:
+What produced this file. `name` is the tool as the suite names it, one of `stratify`, `walk`,
+`tile` and `sieve`, and is what says which per-tool contents to expect. The walker writes
+`walk` whether it was started by `disassembler walk` or run directly as `logan-walker`.
+`external` carries any program whose version changes the result:
 GraphAligner for the walker, `kmer-diversity-sieve` for `sieve`. The resolved path is recorded
 as well as the version, because the version alone does not say which of several installed
 copies ran. `disassembler` is the Python package's version; `disassembler walk` passes it to
@@ -212,7 +215,7 @@ derived from `-o`; see [File naming](#file-naming).
 | `stratify` | the accession list | `--filtered-table`: the LexicMap rows of the chosen accessions |
 | `walk` | the collapsed alignment, reference row first | `--per-accession`, `--flagged`, `--accession-table`, `--reconstructed`, `--alts`, `--bubbles`, `--snv-table`, `--vcf-dir DIR` |
 | `tile` | the collapsed alignment, reference row first | `--per-accession`, `--flagged`, `--accession-table`, `--catalogue`, `--a2m` |
-| `sieve` | the promoted records | none |
+| `sieve` | the promoted records, behind the reference row when the input has one | none |
 
 **The accession table is where per-accession data lives.** `walk --accession-table` and
 `tile --accession-table` write one row per accession, in input order, including the ones that
@@ -294,7 +297,7 @@ version floors in `src/disassembler/resolve.py` are what do.
 | `stratify` | one accession of the discovery output | `format` (what the input was recognised as), `records` (the kmindex records or LexicMap queries it held) | `bins.underfilled`; `accessions.not_selected`; `input`: what was dropped while reading | accessions available and selected, the score range, and per bin the requested, available and selected counts |
 | `walk` | one accession | `grid`, `objects` | three groups: `accessions` (eleven outcomes, among them `unplaced`, `flagged_frameshift` and `flagged_premature_stops`), `alleles` (eight reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) | reconstructed and clean counts, distinct haplotypes, wild-type count and fraction, entropy, coverage and identity quantiles, counts of alternatives, bubbles and SNV sites |
 | `tile` | one accession | nothing | `rows` (five reasons a table row was unusable) and `accessions` (four flags) | tiers, quantiles, entropy (raw, full-coverage and folded), wild-type count and fraction, the ten most frequent haplotypes |
-| `sieve` | one input record | nothing | `records`: `exact_duplicates` (null under `--no-dedup`, where copies are not counted apart), `failed_gates`, `no_kmers`, `not_promoted` | records in, unique and promoted, and whether a reference row was carried through; under `--month-partition`, how many records carry a month (`dated`) and how many months there are (`months`), both null otherwise |
+| `sieve` | one input record | nothing | `records`: `exact_duplicates` (null under `--no-dedup`, where copies are not counted apart), `failed_gates`, `no_kmers`, `not_promoted` | records in, unique and promoted, and whether a reference row was carried through; `wildtype_restored`, the wild-type rows (`tag=WT`) written although the sieve had not promoted them, null when the input has none; under `--month-partition`, how many records carry a month (`dated`) and how many months there are (`months`), both null otherwise |
 
 ## Migration from the 0.1.x summaries
 

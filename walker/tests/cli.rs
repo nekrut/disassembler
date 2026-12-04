@@ -1374,7 +1374,7 @@ fn the_default_walk_reconstructs_and_writes_every_output() {
     let summary = std::fs::read_to_string(outdir.join("aln.summary.json")).unwrap();
     for needle in [
         "\"schema\": 3",
-        "\"name\": \"logan-walker\"",
+        "\"name\": \"walk\"",
         "\"GraphAligner\"",
         "\"grid\": \"gene\"",
         "\"status\": \"ok\"",
@@ -2164,7 +2164,7 @@ fn fetch_only_reports_its_counts_and_exit_code() {
         );
     for needle in [
         "\"schema\": 3",
-        "\"name\": \"logan-walker\"",
+        "\"name\": \"walk\"",
         // Nothing was reconstructed and GraphAligner never ran, so neither is claimed.
         "\"external\": []",
         "\"references\": null",
@@ -2714,6 +2714,28 @@ fn a_reference_with_its_own_stops_is_refused() {
     assert_eq!(code, 2);
     assert!(err.contains("unknown genetic code 7"), "{err}");
     assert_eq!(f.run(&["--genetic-code", "4"]).0, 0, "TGA is Trp there");
+}
+
+/// A reference that is not a whole number of codons is reported once, by the grid, and not at
+/// all under `--non-coding`. The loaders used to add "codon analysis downstream expects a
+/// CDS" for every such record whatever was asked.
+#[test]
+fn a_reference_off_the_codon_length_is_reported_once_and_not_under_non_coding() {
+    let r = format!("{}A", cds(100));
+    let strain = without(&r, 90, 10);
+    let one = [("gene", r.as_str())];
+    let two = [("gene", r.as_str()), ("strain", strain.as_str())];
+    for (name, refs) in [("off-codon-1", &one[..]), ("off-codon-2", &two[..])] {
+        let f = Fixture::samples(name, refs, &[("SRRWT", &r)]);
+        let (code, err) = f.run(&["--non-coding"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("multiple of 3") && !err.contains("CDS"), "{name}: {err}");
+
+        let (code, err) = f.run(&[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("gene is 301 nt, not a multiple of 3, so it is treated as non-coding"), "{name}: {err}");
+        assert_eq!(err.matches("multiple of 3").count(), 1, "{name}: {err}");
+    }
 }
 
 /// The alignment's coordinates are one reference's, whichever reference a primary was

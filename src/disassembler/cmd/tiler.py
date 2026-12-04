@@ -1871,7 +1871,7 @@ def stream_lexicmap_to_msa(
     exit_code = (outputs.EX_OK if count_clean_full > 0 or allow_empty else outputs.EX_FAIL)
     summary_data = {
         "schema": summary_io.SCHEMA,
-        "tool": summary_io.tool("tiler", __version__),
+        "tool": summary_io.tool("tile", __version__),
         "inputs": {
             "references": [
                 {"id": ref_name, "length": ref_len, "sha256": summary_io.seq_sha256(ref_seq)}
@@ -2078,7 +2078,7 @@ def _write_failed_summary(paths: dict, args, started: float, error: str) -> None
     try:
         summary_io.write(
             paths["summary"],
-            tool=summary_io.tool("tiler", __version__),
+            tool=summary_io.tool("tile", __version__),
             inputs={"references": None, "source": summary_io.source(src_kind, src_id, 0)},
             settings={
                 "min_coverage": args.min_cov,

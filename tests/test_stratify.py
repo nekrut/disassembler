@@ -229,6 +229,7 @@ class TestOutputsAndExit(Base):
         s = json.loads(text)
         self.assertEqual(list(s), ["schema", "tool", "inputs", "settings", "run", "discards",
                                    "cohort"])
+        self.assertEqual(s["tool"]["name"], "stratify")
         self.assertEqual(s["cohort"]["bins"], [
             {"lo": 0.5, "hi": 1.0, "requested": 300, "available": 1020, "selected": 300},
             {"lo": 0.0, "hi": 0.5, "requested": 5000, "available": 980, "selected": 980}])
