@@ -1,7 +1,12 @@
 # GraphAligner 1.0.19 and later clip the last base of the query
 
 **Status:** diagnosed 2026-09-16. Decided 2026-10-18: pin GraphAligner 1.0.17b (section 10). The
-golden fixtures were recaptured under it the same day. Not yet reported upstream.
+golden fixtures were recaptured under it the same day. Not yet reported upstream. The pin is
+still current in 0.2.0. Commands and downstream effects below are recorded as they were at the
+time, under 0.1.x: the walker's flags have since been renamed (`--ref`, `--input`,
+`-o <FILE>`; see [`../walker_reference.md`](../walker_reference.md)), and the MAFFT stage they
+mention no longer exists. In 0.2.0 a primary one base short is an alignment row with `-` in
+its last column, and its last codon is listed under `split_codons` in the accession table.
 
 `logan-walker` emits haplotypes exactly one base shorter than the reference CDS. The missing base
 is the last one, which for an in-frame CDS is the final base of the stop codon. This is not a

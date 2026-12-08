@@ -437,7 +437,7 @@ pub(crate) mod tests {
             };
         }
         let mut sorted = indels.to_vec();
-        sorted.sort_by(|a, b| b.0.cmp(&a.0));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (pos, change) in sorted {
             if change > 0 {
                 let ins = rng.dna(change as usize);

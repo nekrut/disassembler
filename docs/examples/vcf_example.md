@@ -1,18 +1,19 @@
 # Intra-host SNP VCF: a worked Zika example
 
-`--emit-vcf` writes the on-path biallelic sites (intra-host SNPs) with their `ka:f` frequency,
-in query coordinates. This is that output on the Zika NS5 cohort, plus what it becomes when the
-per-accession files are merged. Files referenced here live in
-[`zika_ns5/`](zika_ns5/).
+`walk --vcf-dir <DIR>` writes the on-path biallelic sites (intra-host SNPs) of each accession
+with their `ka:f` frequency, on the reference's coordinates. This is that output on the Zika
+NS5 cohort, plus what it becomes when the per-accession files are merged. Files referenced
+here live in [`zika_ns5/`](zika_ns5/).
 
 ## One accession
 
 ```bash
-logan-walker -a SRR6251967 -q queries/markers/zika_ns5.fasta \
-  -o out -f out/primary.fasta --no-emit-alts --emit-vcf
+disassembler walk -a SRR6251967 --ref queries/markers/zika_ns5.fasta \
+  -o out/zika_ns5.fasta --vcf-dir out/vcf
 ```
 
-produces `out/SRR6251967.vcf` (the walker names VCFs `<accession>.vcf`; the copy committed
+writes the alignment to `out/zika_ns5.fasta` and, because it was asked for,
+`out/vcf/SRR6251967.vcf` (the walker names VCFs `<accession>.vcf`; the copy committed
 here as [`SRR6251967.zika_ns5.vcf`](zika_ns5/SRR6251967.zika_ns5.vcf) was renamed to
 record which gene it came from). It holds 11 SNPs, each
 a fork the walked path passes where both alleles clear the abundance and frequency gates:
@@ -28,12 +29,15 @@ zika_ns5  517  .   G    A    .     KaSat   AF=0.1611;AO=4800.0;RO=25000.0;FORK=.
 Every row here is `KaSat` rather than `PASS`, which is explained [below](#the-kasat-filter):
 this run sits at Logan's `ka:f` ceiling, so each frequency is a lower bound.
 
-`REF` is the query gene's base. `ALT` is **each sample allele that differs from that base**,
+`REF` is the reference gene's base. `ALT` is **each sample allele that differs from that base**,
 and `AF` is that allele's frequency. Usually the sample's minority allele, but **the majority
 allele when the sample's consensus differs from the reference**, in which case `AF` is above
 0.5, and **both alleles when neither matches the gene base**, in which case `RO` is 0.0.
 `AO`/`RO` are the alleles' `ka:f` coverage, `FORK` the unitig id of the fork. `POS` is 1-based
-within the query CDS.
+within the reference CDS, and is the same column as in the alignment: both come from one
+placement of the accession's sequence on the reference. With several references, every
+accession's positions are on the grid reference (the first record, or `--grid-ref`), and an
+`ANCHOR` field names the reference the accession was reconstructed against.
 
 This matters for cohort work: filtering or averaging these frequencies as if they were all
 minor-allele frequencies mixes in values above 0.5. Where you want the minor allele
@@ -49,26 +53,27 @@ the cohort output is a **long ("tidy") table**, one row per `(accession, site, a
 wide matrix.
 
 ```bash
-logan-walker -l accessions.txt -q queries/markers/zika_ns5.fasta \
-  -o out -f out/primary.fasta --emit-snv-table   # writes out/snvs.tsv
+disassembler walk --input accessions.txt --ref queries/markers/zika_ns5.fasta \
+  -o out/zika_ns5.fasta --snv-table   # writes out/zika_ns5.snvs.tsv
 ```
 
 [`zika_ns5.snvs.tsv`](zika_ns5/zika_ns5.snvs.tsv):
 
 ```text
-gene      pos   ref  alt  accession    af      ka_alt  ka_ref   fork     ka_saturated  block
-zika_ns5  2225  T    G    SRR6251963   0.1039  2900.0  25000.0  2503128  1
-zika_ns5  2525  G    A    SRR6251963   0.1438  4200.0  25000.0  1834061  1
+gene      pos   ref  alt  accession    af      ka_alt  ka_ref   fork     ka_saturated  block  anchor
+zika_ns5  2225  T    G    SRR6251963   0.1039  2900.0  25000.0  2503128  1                    zika_ns5
+zika_ns5  2525  G    A    SRR6251963   0.1438  4200.0  25000.0  1834061  1                    zika_ns5
 ...
 ```
 
 `ka_saturated` is the `KaSat` flag as a column, and `block` groups the rows that came from one
 alternative haplotype and therefore do sit on one molecule; both are described below. A row
-with no block is an independent call, which is most of them.
+with no block is an independent call, which is most of them. `anchor` is the reference the
+accession was reconstructed against, which with one reference is the gene itself.
 
 Total rows are the sum of SNPs across accessions, a few per accession, so a million-run gene is
 tens of millions of rows, a sub-GB columnar file. Each cluster shard writes its own file; point
-DuckDB at the glob (`read_csv_auto('shard_*/snvs.tsv')`) and never materialise a dense matrix.
+DuckDB at the glob (`read_csv_auto('shard_*/*.snvs.tsv')`) and never materialise a dense matrix.
 The two things you actually want are queries over it.
 
 **Per-site summary** (this is what replaces the wide matrix, and it stays compact at any sample
@@ -77,7 +82,7 @@ count):
 ```sql
 SELECT pos, ref, alt, count(*) AS n_samples,
        round(avg(af),3) AS mean_af, round(min(af),3) AS min_af, round(max(af),3) AS max_af
-FROM read_csv_auto('snvs.tsv', sep='\t')
+FROM read_csv_auto('zika_ns5.snvs.tsv', sep='\t')
 GROUP BY pos, ref, alt HAVING count(*) >= 2 ORDER BY n_samples DESC;
 ```
 
@@ -124,7 +129,7 @@ from the per-accession VCFs by
 [`make_af_matrix.py`](zika_ns5/make_af_matrix.py), which also draws the figure below:
 
 ```bash
-python3 docs/examples/zika_ns5/make_af_matrix.py out/ docs/examples/zika_ns5/zika_ns5
+python3 docs/examples/zika_ns5/make_af_matrix.py out/vcf docs/examples/zika_ns5/zika_ns5
 ```
 
 [`zika_ns5.af_matrix.tsv`](zika_ns5/zika_ns5.af_matrix.tsv) holds 32 sites across 8 samples, 13
@@ -156,7 +161,7 @@ intra-host variation also produces the substrate for exploring cross-sample link
   read counts, and they can be distorted where a unitig is repeat-collapsed.
 - The VCF is per-site, not phased: two rows do not assert co-occurrence on one molecule. Both
   caveats are written into every file's `##` header.
-- Substitutions only; indel alleles stay in `alt_haplotypes.fasta`.
+- Substitutions only; indel alleles are in the alternatives file (`--alts`).
 
 ## INFO after a merge
 
@@ -196,19 +201,28 @@ minima.
 
 ## Regenerating these files
 
-Every file here comes from one run of the eight accessions on 2026-11-18, under GraphAligner
-1.0.17b and bcftools 1.21:
+The eight accessions are `SRR6251963`, `967`, `969`, `973`, `979`, `984`, `992` and `993`.
+The VCF, the merged VCF and the matrix come from one run on 2026-11-18, under GraphAligner
+1.0.17b and bcftools 1.21. The SNV table is from a rerun under 0.2.0 on 2026-12-08, which
+reproduced that run exactly: the per-accession VCF is byte-identical, and the table is the
+earlier one plus its `anchor` column.
 
 ```bash
-logan-walker -l accessions.txt -q queries/markers/zika_ns5.fasta \
-    -o out -f out/primary.fasta --emit-vcf --emit-snv-table
-cp out/snvs.tsv       docs/examples/zika_ns5/zika_ns5.snvs.tsv
-cp out/SRR6251967.vcf docs/examples/zika_ns5/SRR6251967.zika_ns5.vcf
-python3 docs/examples/zika_ns5/make_af_matrix.py out/ docs/examples/zika_ns5/zika_ns5
+disassembler walk --input accessions.txt --ref queries/markers/zika_ns5.fasta \
+    -o out/zika_ns5.fasta --vcf-dir out/vcf --snv-table
+cp out/zika_ns5.snvs.tsv  docs/examples/zika_ns5/zika_ns5.snvs.tsv
+cp out/vcf/SRR6251967.vcf docs/examples/zika_ns5/SRR6251967.zika_ns5.vcf
+python3 docs/examples/zika_ns5/make_af_matrix.py out/vcf docs/examples/zika_ns5/zika_ns5
 
-cd out && for f in SRR*.vcf; do bcftools sort $f -Oz -o $f.gz; bcftools index $f.gz; done
+cd out/vcf && for f in SRR*.vcf; do bcftools sort $f -Oz -o $f.gz; bcftools index $f.gz; done
 bcftools merge -m none ./*.vcf.gz -o merged.vcf   # -> zika_ns5.cohort.merged.vcf
 ```
+
+The same run writes the cohort's alignment, `out/zika_ns5.fasta`: the reference row and five
+distinct haplotypes among the eight accessions. All eight are marked `mixed` in the accession
+table, since each primary crosses two or more of the sites above, which is what this page is
+about: the alignment carries one majority sequence per accession, and the alleles it chose
+between are here.
 
 Run the merge from the directory holding the VCFs, with relative paths: `bcftools` writes its
 whole command line into `##bcftools_mergeCommand`, so absolute paths end up committed.

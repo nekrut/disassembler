@@ -115,7 +115,10 @@ def not_found_message(tool: str) -> str:
 #
 # A recipe floor only constrains the build. This is the stronger guard: it also catches a stale
 # conda environment, an `--walker-bin` pointed at an old build, and a hand-built binary on PATH.
-MIN_WALKER_VERSION = (0, 1, 1)
+#
+# 0.2.0 because `walk` speaks that walker's command line (`--input`, `-o FILE`, the optional
+# outputs). An older walker would refuse it one unknown flag at a time.
+MIN_WALKER_VERSION = (0, 2, 0)
 _WALKER_VER = re.compile(r"^logan-walker (\d+)\.(\d+)\.(\d+)")
 
 
@@ -131,10 +134,11 @@ def walker_version_error(path: str) -> str | None:
         return f"{path}: unrecognised --version output {out!r}"
     if tuple(map(int, m.groups())) < MIN_WALKER_VERSION:
         need = ".".join(map(str, MIN_WALKER_VERSION))
+        t = TOOLS["walker"]
         return (f"{path} is logan-walker {'.'.join(m.groups())}; this disassembler needs "
-                f"logan-walker >= {need}. The biocontainer "
-                f"disassembler:0.1.1--pyhdfd78af_0 ships 0.1.0: use a later build, or "
-                f"`conda install 'logan-walker>={need}'`.")
+                f"logan-walker >= {need}. Install it "
+                f"(`conda install -c conda-forge -c bioconda 'logan-walker>={need}'`) or "
+                f"build the one in this checkout (`{t['build']}`).")
     return None
 
 

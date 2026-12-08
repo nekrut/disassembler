@@ -1,7 +1,7 @@
 # Reference panels
 
-Each panel is a FASTA of coding sequences for one gene across several strains, meant for the
-walker's multi-anchor mode (`docs/walker.md`). Every record is a complete CDS: length divisible
+Each panel is a FASTA of coding sequences for one gene across several strains, meant for
+`walk` with several references (`docs/walker.md`, "Several references"). Every record is a complete CDS: length divisible
 by 3, an ATG start, one terminal stop codon, no internal stop, and no N or IUPAC ambiguity code.
 `tests/test_panels.py` enforces all of that, so a new panel has to meet the same bar.
 
@@ -11,7 +11,9 @@ not a base that matches several things, it is a hole in the anchor that matches 
 ## `sarscov2_spike_11strains.fa`
 
 The spike (S) CDS of eleven SARS-CoV-2 strains. Record 1, `Wuhan_Hu1_ref`, is the coordinate
-reference used by the case studies.
+reference used by the case studies. Being the first record, it is also the grid reference of
+a run on this panel unless `--grid-ref` names another: the alignment, the SNV table and the
+VCFs are on its coordinates whichever strain an accession was reconstructed against.
 
 | record | lineage | source | nt |
 |---|---|---|---:|

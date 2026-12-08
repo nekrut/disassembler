@@ -5,21 +5,32 @@ binary, and each is its own Bioconda package:
 
 | package | built from | provides | depends on |
 |---|---|---|---|
-| `disassembler` | `src/disassembler/` (`noarch: python`) | the `disassembler` CLI | `logan-walker`, `kmer-diversity-sieve`, `mafft`, `fasttree`, plus biopython and requests |
+| `disassembler` | `src/disassembler/` (`noarch: python`) | the `disassembler` CLI: `stratify`, `walk`, `tile`, `sieve` | `logan-walker`, `kmer-diversity-sieve` and biopython |
 | `logan-walker` | `walker/` | `logan-walker` | `graphaligner ==1.0.17b` |
 | `kmer-diversity-sieve` | [stevenweaver/kmer-diversity-sieve](https://github.com/stevenweaver/kmer-diversity-sieve) | `l1_pipeline_serial` | |
 
 ```text
-                 disassembler
-           /        |          \          \
-   logan-walker  kmer-diversity-sieve  mafft  fasttree
+            disassembler
+           /            \
+   logan-walker   kmer-diversity-sieve
         |
    graphaligner
 ```
 
 So `conda install -c conda-forge -c bioconda disassembler` installs everything the CLI calls.
-The walker and the sieve are packaged separately because each is useful on its own, and so that
-a Galaxy tool can depend on only the piece it runs.
+The walker and the sieve are packaged separately because each is useful on its own.
+
+From 0.2.0 that is the whole list. `walk` and `tile` write the alignment themselves, so MAFFT
+is no longer a dependency; no tool builds a tree, so neither is FastTree; and `requests` went
+with `harvest`, its only user (`tile -d` reads a Galaxy dataset with the standard library).
+Which tool needs what:
+
+| tool | runs |
+|---|---|
+| `stratify` | nothing external |
+| `walk` | `logan-walker`, which runs GraphAligner |
+| `tile` | nothing external (biopython, for the genetic codes) |
+| `sieve` | `l1_pipeline_serial` |
 
 ## Platforms
 
@@ -48,50 +59,63 @@ conda create --dry-run --platform osx-64 -c conda-forge -c bioconda disassembler
   revisiting the pin are in
   [`notes/graphaligner_end_clipping.md`](notes/graphaligner_end_clipping.md). The golden
   fixtures in `bench/golden/` were captured under 1.0.17b.
-- **MAFFT 7.526.** 7.525 has a bug in `--addfragments` (the pairlocalalign stage), which is the
-  path `disassembler msa` uses; it is fixed in 7.526 (upstream commit `b4cc76f0`). The flag
-  matters: re-testing with a plain `--add` does not reproduce it. `environment.yml`, the recipe
-  and the Galaxy `msa` tool all pin `mafft >=7.526`, and `msa` runs `mafft --version` before any
-  work and refuses 7.525 by name.
-- **kmer-diversity-sieve 0.1.0** is upstream tag `v0.1.0` (commit `70022da`). The recipe
-  overrides the Makefile's `-march=native`, so the binary runs on any x86-64 machine; the
-  portable build gives byte-identical output on the test fixture.
+- **`logan-walker` 0.2.0 or later.** `disassembler walk` hands the walker a 0.2.0 command line
+  (`--ref`, `--input`, `-o <FILE>`), which an older walker does not know.
+- **`kmer-diversity-sieve` 0.3.0 or later.** `disassembler sieve` relies on flags added in
+  0.3.0 (`--output`, `--dedup`, `--emit-by-record`, `--no-month-partition`) and on `--version`.
+  An older binary ignores a flag it does not know, so it would run with its month partition on
+  and its headers cut at 255 characters, and say nothing; that is why the floor is checked
+  rather than assumed. The recipe overrides the Makefile's `-march=native`, so the packaged
+  binary runs on any x86-64 machine.
 
-The walker floor is enforced at run time as well as by the recipe: the package runs
-`logan-walker --version` before using it and refuses anything below `MIN_WALKER_VERSION`
-(`src/disassembler/resolve.py`), in the `walk` passthrough and in the composites' preflight.
-That catches a stale conda environment, a `--walker-bin` pointed at an old build and a
-hand-built binary on `PATH`, none of which a recipe floor constrains. Raise the constant and the
-recipe floor together.
+Both floors are enforced at run time as well as by the recipe: `disassembler` runs
+`logan-walker --version`, or the sieve binary's `--version`, before using it, and refuses
+anything below `MIN_WALKER_VERSION` or `MIN_SIEVE_VERSION` (`src/disassembler/resolve.py`)
+with exit 127. A sieve binary that does not answer `--version` is older than the floor. That
+catches a stale conda environment, a `--walker-bin` or `--sieve-bin` pointed at an old build
+and a hand-built binary on `PATH`, none of which a recipe floor constrains. Raise a constant
+and its recipe floor together.
 
 ## Versions and tags
 
 - `disassembler`'s version is `__version__` in `src/disassembler/__init__.py`; `disassembler
   --version` prints it.
-- `logan-walker`'s version is in `walker/Cargo.toml`; `logan-walker --version` prints it.
+- `logan-walker`'s version is in `walker/Cargo.toml`; `logan-walker --version` prints it, and
+  `disassembler walk --version` prints both.
 - The two have separate tag series, `v<version>` for `disassembler` and
   `logan-walker-v<version>` for the walker. The Bioconda recipes download those tags' tarballs.
 - `kmer-diversity-sieve` is tagged `v<version>` in its own repository, and its recipe downloads
   that tag's tarball.
-- `disassembler` depends on a minor version range of each binary: the walker at
-  `>=<current minor>,<next minor>`, the sieve at `>=0.1.0,<0.2`.
+- `disassembler` depends on a minor version range of each binary:
+  `logan-walker >=0.2.0,<0.3` and `kmer-diversity-sieve >=0.3.0,<0.4` for 0.2.0.
+- **A tag is a release.** Tag only the commit that is the final release of a version: the
+  recipes build from tags, and for two of the three packages a tag alone publishes (see step
+  4). The in-repo version can read `0.2.0` before the tag exists, so a build from `main` is
+  identified by its commit, not by its version string.
 
 ## Making a release
 
-1. Bump the version in `src/disassembler/__init__.py`, and in `walker/Cargo.toml` (and
-   `walker/Cargo.lock`) if the walker changed.
-2. Run the checks: `cargo clippy --all-targets --release -- -D warnings` and
-   `cargo test --release` in `walker/`, the Python tests in `tests/`, and the golden gate
+1. Set the version in `src/disassembler/__init__.py`, and in `walker/Cargo.toml` (and
+   `walker/Cargo.lock`) if the walker changed. If the command line the walker or the sieve is
+   given changed, raise `MIN_WALKER_VERSION` or `MIN_SIEVE_VERSION` in
+   `src/disassembler/resolve.py` too.
+2. Check that the `extern/kmer-diversity-sieve` submodule pin is a released tag at or above
+   `MIN_SIEVE_VERSION` (`git ls-tree HEAD extern/kmer-diversity-sieve`). The from-source
+   instructions build the sieve from that pin, and the wrapper refuses a binary below the
+   floor, so a pin behind the floor leaves a source checkout without a working `sieve`.
+3. Run the checks: `cargo clippy --all-targets --release -- -D warnings` and
+   `cargo test --release` in `walker/`, the Python tests
+   (`python -m unittest discover -s tests -t tests`), and the golden gate
    (`bench/check_golden.sh`, which needs GraphAligner 1.0.17b and network access). The gate also
    runs in CI on pushes to `main` and on release tags (`.github/workflows/golden.yml`); record
    the URL of a green run, because a local run leaves no record.
-3. Tag the release commit `v<version>`, and `logan-walker-v<version>` if the walker changed.
-4. Update the Bioconda recipes. Bioconda's autobump bot opens a pull request for a new tag
+4. Tag the release commit `v<version>`, and `logan-walker-v<version>` if the walker changed.
+   Update the Bioconda recipes. Bioconda's autobump bot opens a pull request for a new tag
    that changes only the version and checksum, and it merges unreviewed after three days if CI
    passes. The three recipes are set up differently:
 
    - `disassembler` has the bot switched off (`extra: autobump: enable: False`), because its
-     run dependencies and walker floor change between releases. Nothing is published until you
+     run dependencies and its floors change between releases. Nothing is published until you
      open the recipe PR yourself.
    - `logan-walker` and `kmer-diversity-sieve` leave the bot on. A `logan-walker-v<version>`
      tag here, or a `v<version>` tag in the sieve's repository, is published by the bot without
@@ -107,18 +131,20 @@ recipe floor together.
      `curl -sL https://github.com/nekrut/disassembler/archive/refs/tags/<tag>.tar.gz | sha256sum`
    - build number: `0` for a version never published, **one higher** than the published build
      if that version already exists in the channel. It is not reset to 0.
-   - `logan-walker >=<new walker version>,<next minor>`
+   - `logan-walker >=<walker floor>,<next minor>` and
+     `kmer-diversity-sieve >=<sieve floor>,<next minor>`, equal to the two constants in
+     `resolve.py`
    - run dependencies equal to `pyproject.toml`'s `[project] dependencies`, plus the binaries
-     the subcommands shell out to, and nothing else
-   - `mafft >=7.526`
-   - the sieve version's tag points at the `extern/kmer-diversity-sieve` submodule pin
-     (`git ls-tree HEAD extern/kmer-diversity-sieve`)
+     the tools shell out to, and nothing else. For 0.2.0 that removes `mafft`, `fasttree` and
+     `requests` from the 0.1.x recipe
+   - the `test:` commands name subcommands that exist (`disassembler stratify --help`, and so
+     on for `walk`, `tile` and `sieve`); a 0.1.x subcommand now exits 2
+   - the sieve package version the range resolves to is the tag the submodule pins
 5. Bump `main` to the next development version (`__version__ = "<next>.dev0"`, and the walker's
    `Cargo.toml` if it moved), so builds from `main` stop claiming the released version.
 6. Once the recipe PR has merged and the packages have built, verify what was published:
    `conda create --dry-run -c conda-forge -c bioconda disassembler=<version>` resolves the
-   expected `logan-walker` and `mafft`, and the biocontainer carries them too. Read the image's
-   `conda-meta` records rather than trusting a fresh solve, since the image is built by its own
-   solve, which can race the channel index.
-7. Update the version tokens in the Galaxy suite's `macros.xml` (`@TOOL_VERSION@`,
-   `@WALKER_VERSION@`).
+   expected `logan-walker` and `kmer-diversity-sieve`, and the biocontainer carries them too.
+   Read the image's `conda-meta` records rather than trusting a fresh solve, since the image is
+   built by its own solve, which can race the channel index.
+7. Update the version the Galaxy tools install (see [`galaxy.md`](galaxy.md)).

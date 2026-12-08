@@ -1,8 +1,8 @@
-# logan-walker reference
+# Walker reference
 
-Every option, every file the walker writes, what each exit status means, and what the run
-costs in memory and disk. The guide, which explains what the walker does and how it behaves,
-is [`walker.md`](walker.md).
+Every option of `disassembler walk` and `logan-walker`, every file the walker writes, what each
+exit status means, and what the run costs in memory and disk. The guide, which explains what
+the walker does and how it behaves, is [`walker.md`](walker.md).
 
 - [Options](#options)
 - [Outputs](#outputs)
@@ -14,22 +14,54 @@ is [`walker.md`](walker.md).
 
 ## Options
 
-`logan-walker` needs one of `-a`/`-l` and at least one `-q` (`--fetch-only` needs no `-q`).
-Options that are on by default are turned off with a `--no-…` form.
+```text
+disassembler walk --ref <FASTA> (--input <FILE> | -a <ACC>) -o <FILE> [OPTIONS]
+```
 
-### Input and output
+A run needs a reference, one of `--input` and `-a`, and `-o` (`--fetch-only` needs neither a
+reference nor `-o`). A flag that takes a value accepts `--flag VALUE` and `--flag=VALUE`.
+
+### Input
 
 | flag | default | meaning |
 |---|---|---|
-| `-a, --accession <ACC>` | | one SRA accession. At most 64 characters: the value becomes `<out-dir>/<ACC>.vcf`, and a longer one exceeds the filesystem's name limit. An SRA run accession given in lowercase is read as the accession it spells and the run says so; Logan's bucket is case-sensitive, so `srr8209082` fetched as written is a 404, which would be reported as `no_logan_data` for a run Logan has |
-| `-l, --accession-list <FILE>` | | file with one accession per line, plain or gzipped; a repeated accession is processed once, and lowercase SRA accessions are read as above, counted and warned about once for the file. Give `-a` or `-l`, not both |
-| `-q, --query <FASTA>` | | reference CDS, plain or gzipped; repeatable, and more than one record switches on multi-anchor mode |
-| `-o, --out-dir <DIR>` | `walker_output` | output directory |
-| `-f, --out-fasta <FILE>` | `reconstructed_haplotypes.fasta` | primary haplotypes |
-| `--scratch-dir <DIR>` | `/dev/shm`, else the system temp directory | where the run's private scratch directory is made (see [Scratch files](#scratch-files)) |
-| `--spool-dir <DIR>` | `--unitigs-cache` when set, else the system temp directory | where a download, and the adjacency past 4 MiB, go. Deliberately not `--scratch-dir`, which is tmpfs by default, where spilling moves bytes from one part of RAM to another. An accession whose spool will not fit the free space here is skipped as `too_large`, from its real size rather than from `--max-size-mb` (see [Disk](#disk)) |
-| `--summary-seqs` | off | also write each haplotype's literal sequence into the summary, as 0.1.x did. The summary otherwise carries `seq_sha256` and `length`, and the sequence itself is in the FASTA |
-| `--allow-empty` | off | exit 0 when no accession was reconstructed because nothing was found; errors still fail the run, beside successes as well as alone (see [Exit status](#exit-status)) |
+| `-r, --ref <FASTA>` | | reference CDS, plain or gzipped; repeatable, and a file may hold several records. With two or more, each accession is reconstructed against the one that fits it best (see [Several references](walker.md#several-references)). `-q` and `--query` are the 0.1.x spellings and still work |
+| `-i, --input <FILE>` | | file with one accession per line, plain or gzipped; a repeated accession is processed once. Lowercase SRA accessions are read as the accessions they spell, counted and warned about once for the file. Through `disassembler walk` this also takes a kmindex JSON, a LexicMap table or any table with an `accession` column (see [Running it](walker.md#running-it)). `-l` and `--accession-list` still work. Give `--input` or `-a`, not both |
+| `-a, --accession <ACC>` | | one SRA accession, at most 64 characters. One given in lowercase is read as the accession it spells and the run says so; Logan's bucket is case-sensitive, so `srr8209082` fetched as written is a 404, which would be reported as `no_logan_data` for a run Logan has |
+| `--grid-ref <ID>` | the first reference record | the reference whose coordinates the alignment, the SNV table and the VCFs use, and that the clean rules read |
+| `--walker-bin <PATH>` | discovered | `disassembler walk` only: the `logan-walker` executable (`$DISASSEMBLER_WALKER_BIN`, then `PATH`, then this checkout) |
+
+### Output
+
+| flag | default | meaning |
+|---|---|---|
+| `-o, --output <FILE>` | | the alignment: the reference row, then each distinct clean row with the number of accessions carrying it. It must name a file, not a directory |
+| `--no-summary` | off | do not write `<-o stem>.summary.json` |
+| `--allow-empty` | off | exit 0 when the alignment is empty. Errors are never forgiven (see [Exit status](#exit-status)) |
+| `--per-accession [<FILE>]` | `<-o stem>.accessions.fasta` | the alignment before collapsing: one row per clean accession |
+| `--accession-table [<FILE>]` | `<-o stem>.accessions.tsv` | one line per accession, whatever became of it |
+| `--flagged [<FILE>]` | `<-o stem>.flagged.fasta` | the rows the clean rules kept out of the alignment |
+| `--reconstructed [<FILE>]` | `<-o stem>.reconstructed.fasta` | the haplotypes as reconstructed, insertions included and not on the grid |
+| `--alts [<FILE>]` | `<-o stem>.alts.fasta` | alternative alleles at two-allele sites |
+| `--bubbles [<FILE>]` | `<-o stem>.bubbles.json` | every bubble with its branches. The largest output |
+| `--snv-table [<FILE>]` | `<-o stem>.snvs.tsv` | every intra-host SNV, a row per accession, site and allele |
+| `--vcf-dir <DIR>` | | one VCF per accession with intra-host SNVs, as `<DIR>/<ACC>.vcf` |
+
+Each of the bracketed flags is written only when asked for. Given alone it writes to the name
+shown, derived from `-o` by replacing its final extension; given a path it writes there. The
+value is the next argument unless that starts with `-`, so a flag is never swallowed as a
+path; a path that does start with `-` needs the `=` form. Two outputs on one path, or an
+output over an input, is a usage error.
+
+### Alignment and clean rules
+
+| flag | default | meaning |
+|---|---|---|
+| `--align-aa` | off | place gaps by aligning translations, so every gap is whole codons. A primary that cannot be read in one frame keeps its nucleotide alignment. Needs a coding grid reference (see [`--align-aa`](walker.md#--align-aa)) |
+| `--genetic-code <N>` | `11` | NCBI genetic code of the reference, for translation and the stop rule |
+| `--non-coding` | off | the reference is not a CDS: no frame rule and no stop rule. A length that is not a multiple of 3 implies it |
+| `--max-internal-stops <N>` | `0` | premature stops a row may carry and still be in the alignment |
+| `--allow-frameshifts` | off | keep a row whose reading frame stays shifted for 30 bases or more, instead of flagging it |
 
 ### Anchoring, fetching and walking
 
@@ -40,6 +72,7 @@ Options that are on by default are turned off with a `--no-…` form.
 | `--hops <N>` | `5` | hop radius of the subgraph around the anchors |
 | `--max-size-mb <N>` | `4096` | refuse accessions above this compressed size. See [Choosing the size cap](walker.md#choosing-the-size-cap) |
 | `--max-subgraph-nodes <N>` | `1000000` (`0` = off) | refuse an accession whose anchor neighbourhood exceeds this many unitigs, as `subgraph_too_large`. Everything after extraction is proportional to the neighbourhood, so this, and not `--max-size-mb`, is what bounds memory once the gene is found (see [Memory](#memory)) |
+| `--spool-dir <DIR>` | `--unitigs-cache` when set, else the system temp directory | where a download, and the adjacency past 4 MiB, go. Deliberately not `--scratch-dir`, which is tmpfs by default, where spilling moves bytes from one part of RAM to another. An accession whose spool will not fit the free space here is skipped as `too_large`, from its real size rather than from `--max-size-mb` (see [Disk](#disk)) |
 | `--fetch-workers <N>` | `8` | parallel S3 downloads (bandwidth saturates around 8); at least 1 |
 | `--fetch-attempts <N>` | `6` | failed attempts per accession before it is given up. 408, 429, 5xx and transport errors are retried with a jittered exponential backoff (1, 2, 4 ... seconds, capped at 60) and `Retry-After` is honoured; an attempt that transferred real data before the connection dropped resumes and does not count as a failure |
 | `--fetch-timeout <SECS>` | `300` | budget for one fetch attempt, connect and body included. An interrupted transfer resumes from where it stopped, so this bounds how long a stalled connection goes unnoticed, not how long an accession may take |
@@ -47,9 +80,9 @@ Options that are on by default are turned off with a `--no-…` form.
 | `-t, --threads <N>` | `1` | threads per GraphAligner call; above 1 is not reproducible |
 | `--graphaligner <PATH>` | `GraphAligner` on `PATH` | the GraphAligner executable |
 | `--graphaligner-timeout <SECS>` | `3600` | kill a single GraphAligner call after this many seconds and fail that accession only; `0` waits forever. A stall detector, not a budget: the largest subgraph measured here (34,582 nodes) aligns in 0.47 s |
-| `--min-cov <F>` | `0.85` | minimum fraction of the reference a primary must cover, measured as the reference span of the alignment (`ref_cov`) and not as the length of what was walked. See [Outputs](#outputs) |
-| `--primary-metric <M>` | `matched` | multi-anchor primary selection: `matched`, `cov`, `pident` or `cov_x_pident` |
-| `--primary-tie-eps <F>` | `0.002` | references scoring within this of the best are treated as tied and the deepest route wins; `0` decides a tie by panel order instead (see [Multi-anchor mode](walker.md#multi-anchor-mode)) |
+| `--min-cov <F>` | `0.85` | minimum fraction of the reference a primary must cover, measured as the reference span of the graph alignment (`ref_cov`) and not as the length of what was walked. See [Outputs](#outputs) |
+| `--primary-metric <M>` | `matched` | with several references, how the best is chosen: `matched`, `cov`, `pident` or `cov_x_pident` |
+| `--primary-tie-eps <F>` | `0.002` | references scoring within this of the best are treated as tied and the deepest route wins; `0` decides a tie by panel order instead (see [Several references](walker.md#several-references)) |
 | `--prune-frac <F>` | `0.01` | drop unitigs below this fraction of the gene's depth and re-align; `0.0` disables. The re-aligned result is kept only if it spans as much of the reference as the first, give or take 3 bases, **and** only if it differs from the first by more than those bases. Unitigs on the first-pass route with no deeper alternative are never dropped: see [The prune pass](walker.md#the-prune-pass) |
 | `--prune-min-abund <F>` | `5.0` | floor under `--prune-frac`: a unitig at or above this `ka:f` survives the prune whatever the fraction works out to. On a gene shallower than `prune-min-abund / prune-frac` it is the whole rule, so at 180x and the default 1% the prune happens at 5.0 and not at 1.8 |
 | `--no-prefer-majority` | | keep the reference-matching allele on the primary at two-allele sites |
@@ -61,48 +94,72 @@ Options that are on by default are turned off with a `--no-…` form.
 | `--min-abund <F>` | `5.0` | minimum `ka:f` for a branch to count as an allele. **The allele floor only**; the prune's lower bound is `--prune-min-abund`. When the prune is refused, the variant stages inherit the prune's floor instead, since the sub-floor branches it meant to remove are still in the graph |
 | `--min-vaf <F>` | `0.10` | minimum variant allele frequency for an alternative |
 | `--min-abund-frac <F>` | `0.0` (off) | raise the floor to this fraction of the gene's depth (median `ka:f` on the path) |
-| `--rescue-minority` | off | also move the route off a branch the aligner walked that is itself a minority of its fork, onto an outright majority. **Off by default**: on a 5,000-accession slice the correction loop did not converge with it on, making 97,068 corrections against 470 and 7.8 per net substitution. The sites are reported either way, in `minority_left` |
+| `--rescue-minority` | off | also move the route off a branch the aligner walked that is itself a minority of its fork, onto an outright majority. **Off by default**: on a 5,000-accession slice the correction loop did not converge with it on, making 97,068 corrections against 470 and 7.8 per net substitution. The sites are counted either way, in the summary's `discards.minority_sites` |
 | `--alt-max-detour <N>` | `100` | unitigs an alternative may traverse before rejoining the path |
-| `--no-indel-alts` | | substitutions only |
-| `--allow-frameshift-alts` | off | also accept indels whose length is not a multiple of 3 |
+| `--no-indel-alts` | | substitution alleles only |
+| `--allow-frameshift-alts` | off | also accept indel **alleles** whose length is not a multiple of 3. The primary's own frame is governed by `--allow-frameshifts` |
 | `--max-alts <N>` | `32` | most alternative alleles per accession. Credible alleles beyond it are counted and warned about, not dropped silently, and the ones omitted are the 3' sites |
 | `--max-alt-indel <N>` | `30` | largest length change treated as an indel rather than a rerouting. For an alternative haplotype this is per allele; for the consensus correction it is also a budget for the **whole** set of corrections on one accession |
-| `--no-emit-alts` | | do not write `alt_haplotypes.fasta` |
-| `--emit-vcf` | off | write `<out-dir>/<ACC>.vcf` |
-| `--emit-snv-table` | off | write `<out-dir>/snvs.tsv` |
 
-### Offline
+Alternatives are always recovered, whether or not `--alts` asks for the file, so the counts in
+the summary and the accession table do not depend on which outputs were requested.
 
-| flag | meaning |
+### Scratch and cache
+
+| flag | default | meaning |
+|---|---|---|
+| `--scratch-dir <DIR>` | `/dev/shm`, else the system temp directory | where the run's private scratch directory is made (see [Scratch files](#scratch-files)) |
+| `--unitigs-cache <DIR>` | | read-through cache of compressed unitig files |
+| `--offline` | | refuse the S3 fallback; requires `--unitigs-cache` |
+| `--revalidate` | | confirm each cache hit against the bucket before using it; requires `--unitigs-cache`, refused with `--offline` (see [`--revalidate`](walker.md#--revalidate)) |
+| `--fetch-only` | | fill `--unitigs-cache` and exit before any analysis. `--ref` is not needed, `-o` names the summary (default `<unitigs-cache>/fetch.summary.json`), and of the on-request outputs only `--accession-table` applies |
+
+### Removed in 0.2.0
+
+Each of these is refused with a usage error (exit 2) that names what to use instead:
+
+| 0.1.x | 0.2.0 |
 |---|---|
-| `--unitigs-cache <DIR>` | read-through cache of compressed unitig files |
-| `--offline` | refuse the S3 fallback; requires `--unitigs-cache` |
-| `--revalidate` | confirm each cache hit against the bucket before using it; requires `--unitigs-cache`, refused with `--offline` (see [`--revalidate`](walker.md#--revalidate)) |
-| `--fetch-only` | fill `--unitigs-cache` and exit before any analysis |
+| `-o, --out-dir <DIR>` | `-o <FILE>` names the alignment, and other outputs are named after it |
+| `-f, --out-fasta <FILE>` | `--reconstructed [<FILE>]` writes the haplotypes as reconstructed |
+| `--emit-alts`, `--no-emit-alts` | `--alts`; alternatives are written only when asked for |
+| `--emit-vcf` | `--vcf-dir <DIR>` |
+| `--emit-snv-table` | `--snv-table` |
+| `--summary-seqs` | the summary holds nothing per accession: `--reconstructed` for sequences, `--accession-table` for the rest |
+
+`--prefer-majority`, `--indel-alts` and `--no-rescue-minority` name the defaults and are still
+accepted.
 
 ## Outputs
 
+Every name below is for `-o <stem>.fasta`.
+
 | file | when | contents |
 |---|---|---|
-| `-f` (default `reconstructed_haplotypes.fasta`) | always | one primary per reconstructed accession, `>ACC_primary cov=.. pident=.. nodes=.. ka=.. vaf=.. min_vaf=..` (plus ` mixed=1` when the route crosses two or more two-allele sites, and `anchor=` in multi-anchor mode) |
-| `<out-dir>/alt_haplotypes.fasta` | unless `--no-emit-alts` | intra-host alternatives, `>ACC_altN ..` with their VAF and fork, at most `--max-alts` per accession |
-| `<out-dir>/bubbles.json` | always | two-allele sites in the local subgraph, one record per allele set with the flanks it was found between |
-| `<out-dir>/<query stem>.summary.json` | always | the run's provenance, settings, totals, discards and cohort statistics, then one record per accession |
-| `<out-dir>/<query stem>.skipped.tsv` | always | one row per accession that produced no haplotype: `accession`, `outcome`, `bytes`, `detail`. Written even when empty, so it can be read without first testing whether it exists |
-| `<out-dir>/<ACC>.vcf` | `--emit-vcf` | intra-host SNVs of one accession, written only when it has at least one (a VCF an earlier run left for an accession with none is removed) |
-| `<out-dir>/snvs.tsv` | `--emit-snv-table` | one row per (accession, site, allele) across the run. Rows sharing a `block` come from one alternative haplotype, so they do co-occur |
-| `<out-dir>/<query stem>.partial.fasta` | while a run is in flight | the haplotypes so far, in completion order, byte-identical to the records the final FASTA will hold |
-| `<out-dir>/<query stem>.journal.jsonl` | while a run is in flight | one line per finished accession: `index`, `acc`, `status`, `haplotypes`, `length`, `seq_sha256`, `error` |
+| `<stem>.fasta` | always | the alignment: the reference row, then each distinct clean row with its count, most common first |
+| `<stem>.summary.json` | unless `--no-summary` | the run's provenance, settings, totals, discards and cohort statistics. Nothing per accession |
+| `<stem>.accessions.fasta` | `--per-accession` | the reference row, then one row per clean accession, in input order |
+| `<stem>.accessions.tsv` | `--accession-table` | one row per accession in input order, including the ones that produced nothing, with the reason |
+| `<stem>.flagged.fasta` | `--flagged` | the rows the clean rules kept out, `>ACC cov=.. pid=.. flag=FRAMESHIFT ..` or `flag=PREMATURE_STOPS stops=.. codons=..` |
+| `<stem>.reconstructed.fasta` | `--reconstructed` | one primary per reconstructed accession, `>ACC_primary cov=.. pident=.. nodes=.. ka=.. vaf=.. min_vaf=..` (plus ` mixed=1` when the route crosses two or more two-allele sites, and `anchor=` with several references) |
+| `<stem>.alts.fasta` | `--alts` | intra-host alternatives, `>ACC_altN ..` with their VAF and fork, at most `--max-alts` per accession |
+| `<stem>.bubbles.json` | `--bubbles` | two-allele sites in the local subgraph, one record per allele set with the flanks it was found between |
+| `<stem>.snvs.tsv` | `--snv-table` | one row per (accession, site, allele) across the run. Rows sharing a `block` come from one alternative haplotype, so they do co-occur |
+| `<DIR>/<ACC>.vcf` | `--vcf-dir <DIR>` | intra-host SNVs of one accession, written only when it has at least one (a VCF an earlier run left for an accession with none is removed) |
+| `<stem>.partial.fasta` | while a run is in flight | the haplotypes so far, as reconstructed, in completion order |
+| `<stem>.journal.jsonl` | while a run is in flight | one line per finished accession: `index`, `acc`, `status`, `haplotypes`, `length`, `seq_sha256`, `error` |
 
 Every file is written at its final path only once it is complete, so an interrupted run leaves
-no truncated output. A rerun with a writer switched off removes that writer's file from the
-previous run rather than leaving it beside fresh results, and a `<ACC>.vcf` this walker did not
-write is never removed or overwritten. The summary is written even when another output fails:
-every writer is attempted and the first error is returned at the end.
+no truncated output. A rerun that asks for fewer outputs removes what the earlier run left at
+the derived names it is not writing this time, and says so, rather than leaving them beside
+fresh results; a table is removed only when it carries the walker's own header, a file at a
+path you named yourself is never removed, and a `<ACC>.vcf` this walker did not write is never
+removed or overwritten. The summary is written even when another output fails: every writer
+is attempted and the first error is returned at the end.
 
-The output locations are checked before the cohort starts, so an `--out-dir` that cannot be
-made or an `-f` whose parent does not exist fails in a fraction of a second rather than after
-every accession has been fetched and aligned. The probe leaves the filesystem as it found it.
+The output locations are checked before the cohort starts, so an `-o` that cannot be written
+fails in a fraction of a second rather than after every accession has been fetched and
+aligned. The probe leaves the filesystem as it found it.
 
 ### What a killed run leaves
 
@@ -112,12 +169,76 @@ otherwise throw away every reconstruction.
 
 The two journal files are written and flushed as each accession lands, so a run that dies
 leaves the sequences it had already made and a per-accession record of how far it got. They are
-a salvage, not an output: the alternatives, the VCFs, `bubbles.json` and `summary.json` come
-only from a run that reaches the end, and the journal's `acc` column is the list of accessions
-a rerun can leave out. On a clean finish both are removed, so their presence means a run is in
+a salvage, not an output: the alignment, the summary and every on-request output come only
+from a run that reaches the end, and the journal's `acc` column is the list of accessions a
+rerun can leave out. On a clean finish both are removed, so their presence means a run is in
 flight or one died here.
 
-### The primary's header
+### The alignment
+
+The format, the placement and the clean rules are described in
+[The alignment](walker.md#the-alignment). In short:
+
+```text
+>REFERENCE_hiv1_pol len=2739 count=1 type=reference
+>haplotype_00001 count=1 freq=1.00000 tag=variant_rank_1
+```
+
+The reference row's `count=` is the number of clean accessions. A haplotype identical to the
+reference is `tag=WT`, and one with trusted indels adds ` indels=<notation>,...`. An alignment
+in which nothing is clean still holds the reference row.
+
+### The accession table
+
+One row per accession, in input order, tab-separated, with a header. A list is
+comma-separated and reads `None` when empty; a cell that does not apply is empty.
+
+| column | meaning |
+|---|---|
+| `accession` | the accession |
+| `outcome` | how the walk ended: `success`, `unplaced` or one of the negatives and `error` under [Exit status](#exit-status) |
+| `status` | the clean verdict of a placed row: `CLEAN_FULL_LENGTH`, `FLAGGED_FRAMESHIFT` or `FLAGGED_PREMATURE_STOPS` |
+| `haplotype_id` | the alignment row a clean accession joined |
+| `anchor` | the reference the primary was reconstructed against |
+| `length` | the primary's length |
+| `cov` | walked length over reference length |
+| `ref_cov`, `ref_start`, `ref_end` | the share of the reference the graph alignment spans, and the interval. `--min-cov` gates on `ref_cov` |
+| `pident`, `pident_inherited` | identity of the graph alignment, in percent; `pident_inherited` is 1 when it was measured on the route before an allele was spliced in |
+| `depth` | mean `ka:f` of the route |
+| `min_vaf`, `mixed`, `two_allele_sites` | see [What the primary is](walker.md#what-the-primary-is) |
+| `grid_start`, `grid_end`, `grid_cov`, `grid_pident` | the columns the row reaches, the share of the grid reference it covers (bases, plus the columns of trusted deletions), and its identity over the columns holding a base |
+| `aln_mode` | `nt`, `aa`, or `aa_fallback_nt` when `--align-aa` could not be used for this row |
+| `indels` | the row's indels in notation, `(edge)` on an untrusted one |
+| `n_stops`, `stop_codons`, `frameshift` | what the stop rule and the frame rule found |
+| `ins_bases`, `internal_gap_runs`, `split_codons` | [codon QC](walker.md#codon-qc) |
+| `alts`, `snv_sites`, `bubbles` | alternative alleles recovered, SNV rows called, and bubbles found |
+| `n_unitigs`, `n_anchors`, `subgraph_nodes` | the size of the accession's graph, of its anchor set, and of the extracted neighbourhood |
+| `provisional` | 1 when the neighbourhood holds more than 3.0 unitigs per reference base. That is how tangled the graph is around the gene, which is what makes a walk ambiguous |
+| `prune` | how the pruning pass ended: `applied`, `nothing_to_remove`, `would_empty`, `refused_shorter_span`, `refused_no_haplotype`, `refused_trimmed` or `refused_error`; empty when it did not run |
+| `bias_uncorrected` | 1 when the prune ran and its result was thrown away, so the first-pass route stands |
+| `majority_corrections` | sites where the primary was moved onto the majority allele |
+| `depth_saturated` | 1 when a unitig of the neighbourhood sits at Logan's `ka:f` ceiling (see [Logan unitig files](#logan-unitig-files)) |
+| `abundance_missing` | records of the unitig file that carried no abundance |
+| `candidates` | with several references, each one tried, as `id:ref_cov:pident`, the winner first |
+| `seq_sha256` | sha256 of the primary |
+| `source`, `bytes`, `sha256`, `etag` | where the Logan object was read from (`s3`, `cache` or `none`), its size, its sha256 and its `ETag` |
+| `revalidated` | under `--revalidate`: `current`, `replaced`, `refetched` or `unavailable` |
+| `detail` | the reason behind a negative, an `unplaced` or an `error` |
+
+`status`, `haplotype_id`, `indels`, `n_stops` and `stop_codons` carry the same names and
+vocabulary as the tiler's table.
+
+Two of the prune results are worth knowing before reading a row. `refused_trimmed` is a
+realignment that is the first pass's haplotype with up to three bases off an end and nothing
+else changed, which is pure loss and can be a truncated stop codon. `refused_error` is a
+second pass that failed outright, which refuses the prune rather than failing the accession.
+After any refusal the route is the one the aligner produced on the unpruned graph, where its
+pull toward the reference is strongest, and the majority correction skips sites whose
+alternative is below the variant floor, so nothing else corrects them either. That is what
+`bias_uncorrected` marks, and the summary's `cohort.bias_uncorrected` counts it across the
+run, which is the form that is readable at 5,000 accessions.
+
+### The reconstructed primary's header
 
 `cov` is the walked length over the reference length and `pident` the identity of the
 alignment. When a haplotype's identity was inherited from the route before an allele was
@@ -134,52 +255,46 @@ separates them: `cov` says how much sequence came out, `ref_cov` says how much o
 was found, which is what the flag has always meant. On a 300 nt gene at the default 0.85, a
 sample carrying the whole gene with a 60 nt in-frame deletion walks 240 bases; gated on `cov`
 it scores 0.80 and is reported `no_path`, "the gene is not here", which biases presence calls
-against exactly the alleles a deletion study looks for. Both numbers are in each summary
-record, with `ref_span`, the reference interval the alignment covers, because a walk that stops
-60 bases from the 3' end is a different finding from one missing 60 bases in the middle.
+against exactly the alleles a deletion study looks for. Both numbers are in the accession
+table, with `ref_start` and `ref_end`, the reference interval the alignment covers, because a
+walk that stops 60 bases from the 3' end is a different finding from one missing 60 bases in
+the middle.
 
 ### summary.json
 
-The summary follows the contract in [`summaries.md`](summaries.md), which every stage of the
-suite shares and which defines the eight blocks, their order and the stability rules. Keys are
-not repeated here, so that the two cannot drift apart; what follows is only what is particular
-to the walker.
+The summary follows the contract in [`summaries.md`](summaries.md), which every tool of the
+suite shares and which defines the blocks, their order and the stability rules. Keys are not
+repeated here, so that the two cannot drift apart; what follows is only what is particular to
+the walker.
 
-Each record names its haplotype by `seq_sha256` and `length` rather than carrying the sequence,
-which is already in the FASTA. `--summary-seqs` restores the literal `seq` field.
-
-Three per-accession decisions are worth knowing before reading a record:
-
-- `provisional` is true when the neighbourhood holds more than
-  `--subgraph-nodes-per-base-guard` unitigs per reference base. That is how tangled the graph
-  is around the gene, which is what makes a walk ambiguous. `subgraph_fraction`, the
-  neighbourhood's share of the graph, is reported beside it for information only.
-- `prune` is how the pruning pass ended, or `null` when it did not run: `applied`,
-  `nothing_to_remove`, `would_empty`, `refused_shorter_span`, `refused_no_haplotype`,
-  `refused_trimmed` or `refused_error`, with the gene's depth, the floor, the unitigs kept and
-  the reference span of each alignment. `refused_trimmed` is a realignment that is the first
-  pass's haplotype with up to three bases off an end and nothing else changed, which is pure
-  loss and can be a truncated stop codon. `refused_error` is a second pass that failed
-  outright, which refuses the prune rather than failing the accession.
-- `bias_uncorrected` is true when the prune ran and its result was thrown away, so the
-  first-pass route stands. That route is the one the aligner produced on the unpruned graph,
-  where its pull toward the reference is strongest, and `prefer_majority` skips sites whose
-  alternative is below the variant floor, so nothing else corrects them either.
-  `cohort.bias_uncorrected` counts it across the run, which is the form that is readable at
-  5,000 accessions.
-
-Where a fork on the published route still carries the rarer allele, `minority_left` says so and
-counts the reason, and `cohort.accessions_with_minority_sites` carries the run total.
+- It holds nothing per accession. Everything that used to be in its `records` is a column of
+  the accession table, and an accession that produced nothing is a row there (the old
+  `skipped.tsv`).
+- `inputs.grid` names the grid reference, and `inputs.objects` carries the number, total size
+  and one digest of the Logan objects read (see
+  [Input provenance](walker.md#input-provenance)).
+- `settings` records the clean rules and the alignment as well as the walk: the genetic code,
+  whether the reference was read as a CDS, `align` (`nt` or `aa`) and the scores.
+- `run.outputs` lists which files this run wrote. `run.n_ok` counts accessions in the
+  alignment; `cohort.reconstructed` counts reconstructions, which is what 0.1.x called
+  success.
+- `discards.accessions` puts every accession that is not in the alignment in exactly one
+  reason, `unplaced`, `flagged_frameshift` and `flagged_premature_stops` among them.
+  `discards.alleles` counts why alternative alleles were rejected, and
+  `discards.minority_sites` why a fork on the published route still carries the rarer allele.
+- `cohort` carries the clean count, the distinct haplotypes, the wild-type count and fraction,
+  the entropy, coverage and identity quantiles, and the counts of provisional, mixed and
+  bias-uncorrected accessions.
 
 ### bubbles.json
 
-Computed from the graph rather than from the alignment, so it is written even for an accession
-with no path, and most of its records are off the walked route. The VCF, the SNV table and the
+Computed from the graph rather than from the alignment, so it covers an accession with no path
+too, and most of its records are off the walked route. The VCF, the SNV table and the
 alternatives come from forks **on** the route, not from this file.
 
 - **One record per allele set.** The same two alleles can be reachable between several forks
   and merges; each record carries a `flanks` list, whose first entry is the `fork`/`merge` it
-  also reports as its own fields. `n_bubbles` therefore counts sites.
+  also reports as its own fields. The bubble count therefore counts sites.
 - **The floor is the gene's own depth.** A branch must clear the strictest of `--prune-frac`
   of depth, `--min-abund-frac` of depth, and `--min-abund`, and the stage runs after the prune,
   on the graph the prune left. An accession that reconstructed nothing keeps the absolute
@@ -191,16 +306,28 @@ alternatives come from forks **on** the route, not from this file.
 A site can be in the VCF and not here. The two stages look for different things: this one finds
 diamonds, where the alternatives rejoin in a single step, while the variant stages follow an
 alternative for up to `--alt-max-detour` unitigs. On `SRR8209082` the real second population
-rejoins after 31 unitigs, so it reaches the VCF, the SNV table and `alt_haplotypes.fasta` and
+rejoins after 31 unitigs, so it reaches the VCF, the SNV table and the alternatives file and
 has never been in `bubbles.json`.
 
 ### VCF and the SNV table
 
-Positions are 1-based in the reference CDS, and `CHROM` is the gene. In a single-reference run
-every accession's VCF shares one coordinate frame; in a multi-anchor run each uses its own
-winning reference. Reference record ids must be usable as VCF contig names (letters, digits and
-`!#$%&+./:;?@^_|~-`, plus `*` and `=` after the first character), and a run refuses rather than
-writing a VCF no parser will read. A non-ACGT reference base is written as `N` in REF.
+```text
+gene      pos   ref  alt  accession   af      ka_alt  ka_ref  fork   ka_saturated  block  anchor
+hiv1_pol  2451  G    A    SRR8209082  0.3103  3600.0  8000.0  49624  0                    hiv1_pol
+```
+
+Positions are 1-based on the **grid reference**, `gene` (SNV table) and `CHROM` (VCF) name
+it, and `REF` is its base, so every accession of a run shares one coordinate frame whichever
+reference its primary was reconstructed against. That reference is the table's `anchor`
+column, and with several references the VCF's `ANCHOR` INFO field. The positions come from
+the placement that made the alignment row, so a site here is the same column there. A site
+inside an insertion has no column and cannot be reported; those are counted in the summary as
+`discards.alleles.snv_off_grid`.
+
+The grid reference's id must be usable as a VCF contig name (letters, digits and
+`!#$%&+./:;?@^_|~-`, plus `*` and `=` after the first character), and a run asked for VCFs
+refuses rather than writing one no parser will read. A non-ACGT reference base is written as
+`N` in REF.
 
 Frequencies are `ka:f` abundance ratios at the fork, a proxy for allele frequency, per site and
 not phased. **The denominator counts only branches that return to the route**: an exit that
@@ -212,22 +339,22 @@ a k=31 graph two substitutions within 30 nt share one bubble and arrive as one a
 two changes in one codon are the common case. Those rows share a `BLOCK` (VCF) or `block`
 (TSV), which says they **are** on one molecule, unlike two rows that merely share a position.
 Past 8 linked substitutions the alternative is a rerouted stretch of graph rather than a few
-linked changes, so it stays in `alt_haplotypes.fasta` and is counted on stderr.
+linked changes, so it stays in the alternatives file and is counted on stderr. An alternative
+that changes length is not called here either: indel alleles are in `--alts`.
 
-There is no length limit on the SNV mapping; it is bounded by memory, at 256 MiB, which refuses
-the case that is actually expensive, a short but highly divergent pair, and says so.
-
-For a cohort, `snvs.tsv` is the output that scales: it is sparse, concatenates across shards
-and loads straight into DuckDB, while a merged multi-sample VCF becomes a huge, nearly empty
-matrix. A worked example is in [`examples/vcf_example.md`](examples/vcf_example.md).
+For a cohort, the SNV table is the output that scales: it is sparse, concatenates across
+shards and loads straight into DuckDB, while a merged multi-sample VCF becomes a huge, nearly
+empty matrix. A worked example is in [`examples/vcf_example.md`](examples/vcf_example.md).
 
 ## Exit status
 
-Each accession ends with one status, printed as it finishes and recorded in the summary JSON:
+Each accession ends with one outcome, printed as it finishes and recorded in the accession
+table:
 
-| status | meaning | kind |
+| outcome | meaning | kind |
 |---|---|---|
-| `success` | a primary haplotype was reconstructed | |
+| `success` | a primary haplotype was reconstructed and placed on the grid. Its `status` says whether it is in the alignment | |
+| `unplaced` | a primary was reconstructed but could not be placed on the grid reference; `detail` says why | not in the alignment |
 | `no_anchors` | no unitig shares enough k-mers with the reference: the gene is not there | nothing found |
 | `no_path` | GraphAligner ran, wrote its GAF, and either found no alignment or none spanning `--min-cov` of the reference | nothing found |
 | `no_links` | nothing was reconstructed **and** the unitig file carried no `L:` adjacency at all, so no walk could span more than one unitig. A fact about the Logan object, not about the sample: Logan publishes such objects (0 links in 15,864 records for `ERR3988483`). An accession whose gene fits inside a single unitig still reconstructs and is `success` | nothing found |
@@ -238,17 +365,21 @@ Each accession ends with one status, printed as it finishes and recorded in the 
 
 One bad accession does not stop the run: the others are still walked, and whatever was
 reconstructed is still written. **It does make the run fail, though.** An accession that
-errored is a failure of the run, not a thing that was not found, so from 0.2.0 any error at
-all puts the exit code above zero:
+errored is a failure of the run, not a thing that was not found, so any error at all puts the
+exit code above zero:
 
 | exit | when |
 |---|---|
-| `0` | no accession errored, and either something was reconstructed or `--allow-empty` is set |
-| `1` | nothing was reconstructed: either nothing was found and `--allow-empty` is not set, or some found nothing and the rest errored. Also an input that could not be read, or an I/O error |
+| `0` | no accession errored, and either the alignment holds at least one row or `--allow-empty` is set |
+| `1` | the alignment is empty: nothing was found, or what was found was flagged or unplaced, and `--allow-empty` is not set; or some accessions found nothing and the rest errored. Also an input that could not be read, a refused reference, or an I/O error |
 | `2` | the command line could not be understood |
 | `3` | every accession errored. The run did not work, so `--allow-empty` does not apply |
-| `4` | something was reconstructed and at least one accession errored |
-| `127` | GraphAligner is missing or will not start |
+| `4` | the alignment was written with at least one row, and at least one accession errored |
+| `127` | a required program is missing or too old: GraphAligner missing or failing to start, or, through `disassembler walk`, a `logan-walker` that is missing or older than this command line |
+
+The run's success is counted in rows of the alignment, because that is its output. A cohort
+in which every primary was reconstructed and every one was flagged exits 1 without
+`--allow-empty`, with the reasons in `--flagged` and the accession table.
 
 `2` means the same thing in all four `disassembler` tools: those arguments were not
 understood, or they ask for something the inputs cannot give (a `--grid-ref` that is not one
@@ -256,10 +387,10 @@ of the references, say). It never names an outcome of the walk. The message is p
 the usage line. Through 0.1.x the walker returned 1 here.
 
 4 is separate from 1 and 3 on purpose: the run produced real output, so a wrapper that wants
-to keep `reconstructed.fasta` and carry on can tell this case from a run that produced nothing.
-The accessions that failed are listed in `<query stem>.skipped.tsv` with their `error` outcome
-and detail. Through 0.1.x a single success was enough for the whole run to exit 0, so a wrapper
-written against that behaviour needs to handle 4.
+to keep the alignment and carry on can tell this case from a run that produced nothing. The
+accessions that failed are rows of the accession table with the `error` outcome and their
+detail, and their messages are on stderr. Through 0.1.x a single success was enough for the
+whole run to exit 0, so a wrapper written against that behaviour needs to handle 4.
 
 `--allow-empty` covers none of 1 (when it is an unreadable input or an I/O error), 2 or 127.
 
@@ -297,7 +428,9 @@ The arrays grow by doubling and are measured periodically, so the refusal lands 
 doubling of the budget rather than exactly on it, which is why the line says "up to".
 
 To contain a run, lower `-w` and `--fetch-workers`; they multiply. Excluded from the bound:
-GraphAligner, the scratch GFA and the output buffers.
+GraphAligner, the scratch GFA and the output buffers. Placing a primary on the grid has its own
+ceiling, 256 MiB for one alignment, past which the accession is `unplaced` rather than
+aligned.
 
 ### When the gene does not bound it
 
@@ -438,11 +571,11 @@ Logan's unitigs are BCALM2 output from a k = 31 compacted de Bruijn graph. A hea
   notes say that in some large accessions this field is spelled `km:f` instead and that the two
   carry the same information, so the walker reads either. A record carrying neither is not read
   as 0x coverage: those records are counted, warned about once per accession, and reported as
-  `abundance_missing` in `summary.json` (per record, and as a count of affected accessions in
-  the `cohort` block). The field is written only when the count is non-zero. It matters because
-  an abundance the walker cannot read leaves every depth-based stage inert: the prune floor
-  collapses, no fork has a majority to correct towards, no branch clears `--min-abund`, and the
-  VCF comes back empty, none of which is an error.
+  `abundance_missing` in the accession table, and as a count of affected accessions in the
+  summary's `cohort` block, where the field is written only when the count is non-zero. It
+  matters because an abundance the walker cannot read leaves every depth-based stage inert: the
+  prune floor collapses, no fork has a majority to correct towards, no branch clears
+  `--min-abund`, and the VCF comes back empty, none of which is an error.
 - `ka:f` **is clipped at 25,000.** Measured on three cached accessions: `ERR2028820` has 664
   unitigs at exactly 25000.0 against 4 at the next value down, `SRR8209082` has 802 against 24, and
   `SRR12363134` has one at 25000.0 whose next-highest neighbour is 14500.0. Where a branch is
@@ -450,8 +583,8 @@ Logan's unitigs are BCALM2 output from a k = 31 compacted de Bruijn graph. A hea
   a 3,000x allele beside a true 250,000x one is 1.2%, but against a clipped 25,000 it reports
   10.7% and clears the default `--min-vaf`. The true depth is not recoverable from the file, so
   the walker flags rather than drops: `KaSat` in the VCF FILTER column, a `ka_saturated` column
-  in `snvs.tsv`, `ka_sat=1` on the alt header, `"ka_saturated"` on each bubble, and `ka_max`
-  with `depth_saturated` per accession in the summary. `bcftools view -f PASS` now drops these
+  in the SNV table, `ka_sat=1` on the alt header, `"ka_saturated"` on each bubble, and
+  `depth_saturated` per accession in the accession table. `bcftools view -f PASS` drops these
   rows, which is the intended behaviour and a change from 0.1.x, where they passed unmarked.
 - `L:s1:t:s2` in unitig `u`'s header is the traversal from `u` on strand `s1` to `t` on strand
   `s2`. Every edge appears in both endpoints' headers, so the graph is closed under reversal.

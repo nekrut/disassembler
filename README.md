@@ -5,29 +5,40 @@
 # disassembler
 
 Reconstruct the coding haplotypes of a gene across thousands of SRA runs, straight from the
-[Logan](https://github.com/IndexThePlanet/Logan) assemblies of the whole SRA, and turn them into
-a codon alignment and a phylogeny.
+[Logan](https://github.com/IndexThePlanet/Logan) assemblies of the whole SRA, and write them as
+one alignment on the reference's coordinates.
 
-Given a reference coding sequence, disassembler finds the runs that carry the gene, recovers the
-gene's sequence in each run, and aligns the results in frame. It has two routes:
+Given a reference coding sequence and a search result naming the runs that carry it,
+disassembler recovers the gene's sequence in each run, places it on the reference, checks its
+reading frame and stop codons, and collapses the clean rows into distinct haplotypes with
+their counts. It is four tools:
 
-- **The walker route** (kmindex, then `logan-walker`). A
-  [kmindex](https://github.com/tlemane/kmindex) search names the candidate runs. For each run,
-  `logan-walker` streams Logan's unitig graph from S3, anchors the reference by shared k-mers,
-  walks the local subgraph with GraphAligner, and reconstructs the full-length gene. It also
-  recovers intra-host alternative alleles and can report them as VCFs or one long SNV table.
-  The sequence it publishes is a majority-consensus path, not a phased haplotype: where a
-  sample holds two strains differing at sites the graph does not link, the walker says so with
-  `mixed=1` in the FASTA header rather than presenting the combination as clonal.
-- **The tiler route** (LexicMap, then the tiler). A
-  [LexicMap](https://github.com/IndexThePlanet/LexicMap) search of Logan's contigs is tiled
-  onto the reference, checked for premature stop codons, sorted into
-  clean and flagged tiers, and collapsed into unique haplotypes. It is much faster, because it
-  never downloads a unitig graph, but it projects each run onto the reference rather than
-  walking a haplotype, and it has no intra-host variants.
+| tool | does | docs |
+|---|---|---|
+| `stratify` | chooses a cohort from a kmindex or LexicMap result | [`stratify.md`](docs/stratify.md) |
+| `walk` | walks Logan's unitig graphs into an alignment of coding haplotypes | [`walker.md`](docs/walker.md) |
+| `tile` | tiles LexicMap hits into an alignment of coding haplotypes | [`tiler.md`](docs/tiler.md) |
+| `sieve` | thins near-duplicate sequences | [`sieve.md`](docs/sieve.md) |
 
-Both routes can thin near-duplicate haplotypes with a k-mer diversity sieve, and both end in a
-reference-guided codon MSA (MAFFT) and a FastTree tree.
+`walk` and `tile` are two engines for the same job. They write the same alignment, in the same
+conventions, under the same frame and stop rules, so everything downstream reads either:
+
+- **`walk`** (after a [kmindex](https://github.com/tlemane/kmindex) search, or any list of
+  accessions). For each run, `logan-walker` streams Logan's unitig graph from S3, anchors the
+  reference by shared k-mers, walks the local subgraph with GraphAligner, and reconstructs the
+  full-length gene. It also recovers intra-host alternative alleles and can report them as
+  VCFs or one long SNV table. The sequence it publishes is a majority-consensus path, not a
+  phased haplotype: where a sample holds two strains differing at sites the graph does not
+  link, the walker says so (`mixed` in its accession table) rather than presenting the
+  combination as clonal.
+- **`tile`** (after a [LexicMap](https://github.com/IndexThePlanet/LexicMap) search). The
+  search's hits against Logan's contigs are tiled onto the reference. It is much faster,
+  because it never downloads a unitig graph, but it projects each run onto the reference
+  rather than walking a haplotype, and it has no intra-host variants.
+
+There is no orchestration and no tree builder inside the suite. Each tool reads a file and
+writes a file, a workflow or the recipes below chain them, and the alignment that comes out is
+ready for whichever tree builder or selection analysis comes next.
 
 ## Install
 
@@ -37,11 +48,14 @@ reference-guided codon MSA (MAFFT) and a FastTree tree.
 conda install -c conda-forge -c bioconda disassembler
 ```
 
-This installs the `disassembler` CLI together with `logan-walker`, `kmer-diversity-sieve`,
-GraphAligner, MAFFT and FastTree. See [`docs/packaging.md`](docs/packaging.md).
+This installs the `disassembler` CLI together with `logan-walker`, `kmer-diversity-sieve` and
+GraphAligner. See [`docs/packaging.md`](docs/packaging.md). The package is built from release
+tags, so it can be behind this branch: `disassembler --version` says what you have. This page
+describes 0.2.0. The 0.1.x command line was different (ten subcommands), and is documented at
+the `v0.1.1` tag.
 
-**Galaxy:** six tool wrappers are being contributed to the IUC, to publish on the Tool Shed as
-`suite_disassembler`. See [`docs/galaxy.md`](docs/galaxy.md) for what each one wraps.
+**Galaxy:** wrappers for the four tools are planned and not published yet. See
+[`docs/galaxy.md`](docs/galaxy.md).
 
 **From source:**
 
@@ -50,43 +64,102 @@ git clone --recurse-submodules https://github.com/nekrut/disassembler
 cd disassembler
 conda env create -f environment.yml && conda activate disassembler   # pip install -e . included
 (cd walker && cargo build --release)                                # needs Rust (rustup.rs)
-(cd extern/kmer-diversity-sieve && make serial)                     # only for --sieve
+(cd extern/kmer-diversity-sieve && make serial)                     # only for `sieve`
 ```
 
-`disassembler` finds `logan-walker` and the sieve on `PATH`, through `DISASSEMBLER_WALKER_BIN`
-and `DISASSEMBLER_SIEVE_BIN`, or in the source tree's build locations.
+`disassembler` finds `logan-walker` and the sieve through `--walker-bin` and `--sieve-bin`,
+then `DISASSEMBLER_WALKER_BIN` and `DISASSEMBLER_SIEVE_BIN`, then `PATH`, then the source
+tree's build locations. It checks each binary's version before using it and says so when one
+is too old.
 
 ## Quick start
 
+One accession:
+
 ```bash
-# One accession through the walker
-disassembler walk -a SRR8209082 -q queries/query_hiv1_pol.fasta -o out -f out/hiv1_pol.fasta
+disassembler walk -a SRR8209082 --ref queries/query_hiv1_pol.fasta -o out/hiv1_pol.fasta
+#   out/hiv1_pol.fasta          the alignment
+#   out/hiv1_pol.summary.json   what ran, and how it ended
+```
 
-# Accessions to a codon alignment and tree, with intra-host SNVs
-disassembler reconstruct -l accessions.txt -q queries/markers/zika_ns5.fasta -o out/zika \
-    --emit-snv-table
+**The walker route**, from a kmindex result to a thinned alignment:
 
-# A kmindex search (shard JSONs from Galaxy) to candidate lists, then a cohort
-disassembler harvest --history-id <HISTORY_ID> --collection-id <COLLECTION_ID> -o candidates/
-disassembler stratify -o candidates/ --score-bin 0.5:1.01:100
-disassembler reconstruct -l candidates/zika_ns5.bins.txt -q queries/markers/zika_ns5.fasta -o out/zika
+```bash
+# 200 accessions from the top score bin (leave --bin out to keep every accession)
+disassembler stratify --input kmindex_result.json -o cohort.txt --bin 0.9:1.0:200
+# Reconstruct and align them, with a table of intra-host SNVs
+disassembler walk --ref queries/markers/zika_ns5.fasta --input cohort.txt -o zika_ns5.fasta --snv-table
+# Optional: thin near-duplicate haplotypes
+disassembler sieve --input zika_ns5.fasta -o zika_ns5.sieved.fasta
+```
 
-# A LexicMap search table to a tiled cohort, codon alignment and tree
-disassembler from-lexicmap -q queries/query_hiv1_pol.fasta -f hiv1_pol_lexicmap.tsv.gz -o out/hiv1_pol
+**The tiler route**, from a LexicMap table to a thinned alignment:
+
+```bash
+disassembler tile --ref queries/query_hiv1_pol.fasta --input hiv1_pol_lexicmap.tsv.gz -o hiv1_pol.fasta
+disassembler sieve --input hiv1_pol.fasta -o hiv1_pol.sieved.fasta
+```
+
+**To a tree.** The alignment is reference-length FASTA and rows are named by their first word,
+so a tree builder takes it as it is. With FastTree, for example (not installed by this
+package):
+
+```bash
+FastTree -nt -gtr zika_ns5.sieved.fasta > zika_ns5.nwk
+```
+
+**Crossing the routes.** Each tool recognises its input by content, so a search result does not
+have to be converted first. `walk --input` takes a kmindex JSON or a LexicMap table as readily
+as a list, and `stratify --filtered-table` cuts one LexicMap table down to a subset that `tile`
+and `walk` can both read:
+
+```bash
+disassembler stratify --input hits.lexicmap.tsv -o subset.txt --bin 80:100:500 --filtered-table
+disassembler tile --ref gene.fasta --input subset.filtered.tsv -o tiled.fasta
+disassembler walk --ref gene.fasta --input subset.filtered.tsv -o walked.fasta
 ```
 
 `queries/` holds reference CDSs to start from: PfCRT, HIV-1 *pol* and 26 marker genes under
-`queries/markers/`. **One gene per `-q`**: the walker keeps one primary per accession, so a
-pool holding two different genes reports only one of them. Several references are fine when
-they are strains of the same gene, as `panels/sarscov2_spike_11strains.fa` is. See
+`queries/markers/`. **One gene per run**: the walker keeps one primary per accession, so a
+set of references holding two different genes reports only one of them. Several references are
+fine when they are strains of the same gene, as `panels/sarscov2_spike_11strains.fa` is. See
 [`queries/README.md`](queries/README.md) and [`panels/README.md`](panels/README.md).
 
 ## What comes out
 
-A walk writes the primary haplotype per accession, the intra-host alternatives, the bubbles,
-a row per accession that produced nothing, and a summary; `--emit-vcf` and `--emit-snv-table`
-add the variant tables. The headers carry the numbers you need to decide whether to trust a
-record:
+Each tool writes **one file by default, named by `-o`**, and a summary beside it. Everything
+else is written only when asked for, and takes its name from `-o` unless given a path.
+
+For `walk` and `tile` the default is the alignment: the reference row, then each distinct
+clean row with the number of accessions carrying it, most common first.
+
+```text
+>REFERENCE_candida_auris_erg11 len=1575 count=7498 type=reference
+>haplotype_00001 count=3111 freq=0.41491 tag=variant_rank_1
+>haplotype_00002 count=1704 freq=0.22726 tag=variant_rank_2
+...
+>haplotype_00009 count=76 freq=0.01014 tag=WT
+>haplotype_00014 count=16 freq=0.00213 tag=variant_rank_14 indels=1289_1290insCTG
+```
+
+Every row is the reference's length. A deletion, or a position the run does not cover, is `-`;
+an insertion has no column, so it is named in the header instead. A row is *clean* when it
+covers enough of the reference, stays in frame and has no premature stop (each engine's page
+gives its exact rules); the rest are kept out of the alignment and written, labelled with why,
+by `--flagged`.
+
+On request (the same flags mean the same thing in both engines):
+
+| flag | writes |
+|---|---|
+| `--per-accession` | the alignment before collapsing: one row per clean accession |
+| `--accession-table` | one line per accession, whatever became of it, and which haplotype it joined |
+| `--flagged` | the rows the clean rules kept out |
+| `tile --catalogue`, `tile --a2m` | each haplotype's changes against the reference; the alignment in A2M |
+| `walk --reconstructed`, `--alts` | the haplotypes as reconstructed, off the grid; the intra-host alternative alleles |
+| `walk --snv-table`, `--vcf-dir`, `--bubbles` | intra-host SNVs as one long table or a VCF per accession; every bubble as JSON |
+
+The walker's own records carry the numbers you need to decide whether to trust one:
 
 ```text
 >SRR8209082_primary cov=1.000 pident=97.5 nodes=2479 ka=16859.3 vaf=1.00 min_vaf=0.690
@@ -100,52 +173,61 @@ a primary is the constant 1.0 that earlier releases carried; `min_vaf=` is the m
 The `alt1` record is the 31% allele at that same fork, written as its own full-length sequence
 rather than as a coordinate.
 
-`--emit-snv-table` writes one row per (accession, site, allele), which is the form that scales
-to a cohort:
+`--snv-table` writes one row per (accession, site, allele), which is the form that scales to a
+cohort:
 
 ```text
-gene      pos   ref  alt  accession   af      ka_alt  ka_ref  fork   ka_saturated  block
-hiv1_pol  2451  G    A    SRR8209082  0.3103  3600.0  8000.0  49624  0
+gene      pos   ref  alt  accession   af      ka_alt  ka_ref  fork   ka_saturated  block  anchor
+hiv1_pol  2451  G    A    SRR8209082  0.3103  3600.0  8000.0  49624  0                    hiv1_pol
 ```
 
-Every stage also writes a `summary.json` to the same contract
-([`docs/summaries.md`](docs/summaries.md)), so a workflow can branch on the outcome without
-parsing logs:
+`--accession-table` is where everything per accession lives, including the accessions that
+produced nothing and why. A few of its columns, for the same run:
+
+```text
+accession   outcome  status             haplotype_id     cov     pident  min_vaf  mixed  provisional  prune
+SRR8209082  success  CLEAN_FULL_LENGTH  haplotype_00001  0.9996  97.52   0.6897   0      1            applied
+```
+
+`provisional` is 1 here because the gene's neighbourhood is unusually tangled (42% of this
+accession's whole graph), which is the walker saying the walk was ambiguous rather than that it
+failed.
+
+Every tool also writes `<-o stem>.summary.json` to one contract
+([`docs/summaries.md`](docs/summaries.md)): what ran, on what, with which settings, how it
+ended, what was discarded and why, and statistics over the result. It holds nothing per
+accession, so it is a few kilobytes at any cohort size, and a workflow can branch on it
+without parsing logs:
 
 ```json
-{"acc": "SRR8209082", "status": "success", "subgraph_fraction": 0.424142,
- "provisional": true, "bias_uncorrected": false, "snv_sites": 1, "alts": 1,
- "prune": {"outcome": "applied", "depth": 15000.0, "floor": 150.0,
-           "unitigs": 34582, "unitigs_kept": 6946}}
+"run": {"status": "ok", "exit_code": 0, "n_records": 1, "n_ok": 1,
+        "outputs": ["alignment", "accession_table", "reconstructed", "alts", "snv_table"]}
 ```
 
-`provisional: true` here means the gene's neighbourhood is unusually tangled (42% of this
-accession's whole graph), which is the walker saying the walk was ambiguous rather than that it
-failed. A worked cohort, from VCFs to a site-by-accession matrix, is in
+A worked cohort, from VCFs to a site-by-accession matrix, is in
 [`docs/examples/vcf_example.md`](docs/examples/vcf_example.md).
 
-## Commands
+## Conventions the four tools share
 
-| command | does | docs |
-|---|---|---|
-| `harvest` | merge kmindex shard JSONs into per-target accession lists and scores | [`kmindex.md`](docs/kmindex.md) |
-| `stratify` | sample a cohort from a harvest by score bin | [`kmindex.md`](docs/kmindex.md) |
-| `fetch` | download unitig files into a local cache for offline runs | [`walker.md`](docs/walker.md#offline-cache) |
-| `walk` | run `logan-walker`: reconstruct haplotypes from Logan unitigs | [`walker.md`](docs/walker.md) |
-| `tile` | tile a LexicMap search into a codon-checked cohort | [`tiler.md`](docs/tiler.md) |
-| `sieve` | thin near-duplicate haplotypes | [`sieve.md`](docs/sieve.md) |
-| `msa` | reference-guided codon MSA and FastTree tree | [`codon_msa.md`](docs/codon_msa.md) |
-| `reconstruct` | walk, then optional sieve, then msa | [`codon_msa.md`](docs/codon_msa.md#disassembler-reconstruct) |
-| `from-kmindex` | harvest, optional stratify, then reconstruct | [`kmindex.md`](docs/kmindex.md#disassembler-from-kmindex) |
-| `from-lexicmap` | tile, then optional sieve, then msa | [`tiler.md`](docs/tiler.md#from-lexicmap) |
+- **`--ref`, `--input`, `-o`.** The reference, the input and the one default output are spelled
+  the same way everywhere. Every tool has `--help`, which ends with the exit statuses it can
+  return.
+- **Inputs are recognised by content, never by name.** A bare accession list, a LexicMap table,
+  a kmindex JSON (one merged file, shard files, or a directory of them) and any tab-separated
+  table with an `accession` column are told apart by what is in them, so a Galaxy
+  `dataset_<id>.dat` works. Every input can be plain or gzip-compressed, which is also read
+  from the file's first bytes, and most can be a pipe. zstd-compressed input is refused with a
+  message; decompress it first.
+- **One exit-code table.** 0 is success, 1 a failed run or an empty output, 2 a command line
+  that could not be understood. `--allow-empty` turns an empty output into exit 0 and never
+  forgives an error. The full table is in [`docs/summaries.md`](docs/summaries.md#run).
+- **`--no-summary`** turns the summary off for a run.
 
-Every command has `--help`. The composites group their options by stage and pass anything after
-a literal `--` to the walker.
-
-Every input file (FASTA references and haplotypes, accession lists, LexicMap tables, kmindex
-shards) can be plain or gzip-compressed. Compression is recognised from the file's first bytes,
-not its name, so a Galaxy `dataset_<id>.dat` works either way, and so does a pipe such as
-`<(zcat hits.tsv.gz)`. zstd-compressed input is refused with a message; decompress it first.
+**Coming from 0.1.x.** `harvest`, `fetch`, `msa`, `reconstruct`, `from-kmindex` and
+`from-lexicmap` were removed in 0.2.0. Each still answers with one line saying what replaced
+it. `walker` and `lexicmap` forward to `walk` and `tile` with a notice. Removed walker flags
+(`-f`, `--out-dir`, `--emit-vcf`, `--emit-snv-table`, ...) are refused with the name of the
+flag to use instead.
 
 ## Documentation
 
@@ -153,17 +235,16 @@ not its name, so a Galaxy `dataset_<id>.dat` works either way, and so does a pip
 
 How to use it:
 
-- [`docs/walker.md`](docs/walker.md): what `logan-walker` does, how to run it, multi-anchor
-  mode and offline caching, with every flag, output and exit code in
-  [`docs/walker_reference.md`](docs/walker_reference.md)
-- [`docs/kmindex.md`](docs/kmindex.md): `harvest`, `stratify` and `from-kmindex`
-- [`docs/tiler.md`](docs/tiler.md): the tiler route
+- [`docs/stratify.md`](docs/stratify.md): choosing a cohort from a kmindex or LexicMap result
+- [`docs/walker.md`](docs/walker.md): what the walker does, how to run it, its alignment and
+  clean rules, multi-reference runs and offline caching, with every flag, output and exit
+  code in [`docs/walker_reference.md`](docs/walker_reference.md)
+- [`docs/tiler.md`](docs/tiler.md): the tiler, its tiers and its outputs
 - [`docs/sieve.md`](docs/sieve.md): diversity thinning and how to choose its threshold
-- [`docs/codon_msa.md`](docs/codon_msa.md): the codon MSA and tree, and `reconstruct`
 - [`docs/examples/vcf_example.md`](docs/examples/vcf_example.md): intra-host SNVs on a Zika
   cohort, from VCF to the long table and DuckDB
-- [`docs/summaries.md`](docs/summaries.md): the summary JSON every stage writes, and its
-  schema versioning
+- [`docs/summaries.md`](docs/summaries.md): the summary JSON every tool writes, the exit
+  codes, and how output files are named
 - [`docs/troubleshooting.md`](docs/troubleshooting.md): failure modes by symptom
 - [`docs/galaxy.md`](docs/galaxy.md) and [`docs/packaging.md`](docs/packaging.md): Galaxy
   tools, Bioconda packages and releases
@@ -184,22 +265,22 @@ Why it works the way it does:
 ## Repository layout
 
 ```text
-src/disassembler/   the Python package and the `disassembler` CLI (cmd/ holds one module per command)
+src/disassembler/   the Python package and the `disassembler` CLI (cmd/ holds one module per tool)
 walker/             logan-walker, the Rust walker (see walker/README.md)
 extern/             kmer-diversity-sieve, as a git submodule
 queries/            reference CDSs (see queries/README.md)
-panels/             multi-strain reference panels for multi-anchor runs (see panels/README.md)
+panels/             multi-strain reference panels for multi-reference runs (see panels/README.md)
 bench/              golden fixtures and gate, k-mer sensitivity simulation, accession lists
 docs/               user and design documentation
-tests/              Python tests
+tests/              Python tests, and the clean-rule fixtures both engines are held to
 ```
 
 ## Tests
 
 ```bash
 (cd walker && cargo test --release)          # offline; network tests are #[ignore]
-for t in tests/test_*.py; do python "$t"; done
-bash tests/test_sieve.sh                      # needs the sieve submodule
+python -m unittest discover -s tests -t tests
+bash tests/test_sieve.sh                      # builds the sieve submodule
 bench/check_golden.sh                         # needs GraphAligner 1.0.17b and network
 ```
 

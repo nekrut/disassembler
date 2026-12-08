@@ -1,10 +1,11 @@
-# logan-walker
+# The walker
 
 `logan-walker` reconstructs the coding sequence of one gene in each of a list of SRA runs, from
-Logan's unitig graphs. It is a Rust binary (`walker/`), packaged on Bioconda as `logan-walker`.
-`disassembler walk` (`disassembler walker` through 0.1.x, which still works) passes its
-arguments straight to it, and `disassembler reconstruct` and
-`from-kmindex` run it as a stage.
+Logan's unitig graphs, and writes the reconstructions as one alignment on a reference's
+coordinates. It is a Rust binary (`walker/`), packaged on Bioconda as `logan-walker`.
+`disassembler walk` runs it: it recognises the accession input, then passes every other
+argument straight to the binary (`disassembler walker`, the 0.1.x name, still works and prints
+a notice).
 
 This page is the guide: what the walker does, how to run it, and how it behaves. Every flag,
 every output file, the exit statuses and the resource model are in
@@ -12,9 +13,10 @@ every output file, the exit statuses and the resource model are in
 
 - [How it works](#how-it-works)
 - [Running it](#running-it)
+- [The alignment](#the-alignment)
 - [What the primary is](#what-the-primary-is)
 - [The prune pass](#the-prune-pass)
-- [Multi-anchor mode](#multi-anchor-mode)
+- [Several references](#several-references)
 - [Offline cache](#offline-cache)
 - [Choosing the size cap](#choosing-the-size-cap)
 - [Input provenance](#input-provenance)
@@ -39,13 +41,18 @@ For each accession, given a reference CDS:
 5. **Align** the reference through that subgraph with `GraphAligner -x dbg`.
 6. **Stitch** the walked path into the primary haplotype. By default the walker then prunes
    low-depth branches and re-aligns (`--prune-frac`), puts the majority allele on the primary
-   (`--prefer-majority`, at two-allele sites), and writes the remaining intra-host alleles as
-   alternative haplotypes (`--emit-alts`). Why these exist is in
+   at two-allele sites (switched off by `--no-prefer-majority`), and recovers the remaining
+   intra-host alleles as alternative haplotypes. Why these exist is in
    [`notes/intra_accession_variance.md`](notes/intra_accession_variance.md).
-7. **Write** the primaries, the alternatives, `bubbles.json`, a summary JSON, a `skipped.tsv`
-   naming every accession that produced nothing, and optionally per-accession VCFs and a
-   cohort SNV table. A journal of the run's progress is written as it goes, so a run that is
-   killed still leaves what it had reconstructed.
+7. **Place** the primary on the reference's coordinates, as a reference-length row, and judge
+   the row by the clean rules: reading frame and stop codons. See
+   [The alignment](#the-alignment).
+8. **Write** the alignment (the reference row, then each distinct clean row with the number
+   of accessions carrying it) and a summary JSON, and on request the per-accession rows, the
+   flagged rows, a table with one line per accession, the haplotypes as reconstructed, the
+   alternatives, the bubbles, per-accession VCFs and a cohort SNV table. A journal of the
+   run's progress is written as it goes, so a run that is killed still leaves what it had
+   reconstructed.
 
 Accessions are fetched and processed in parallel (`--fetch-workers` download, `-w` compute), and
 outputs are written in input order whatever order the work finishes in.
@@ -53,9 +60,29 @@ outputs are written in input order whatever order the work finishes in.
 ## Running it
 
 ```bash
-logan-walker -a SRR8209082 -q queries/query_hiv1_pol.fasta -o out -f out/hiv1_pol.fasta
-disassembler walk -l accessions.txt -q queries/markers/zika_ns5.fasta -o out/zika --emit-snv-table
+# One accession
+logan-walker -a SRR8209082 --ref queries/query_hiv1_pol.fasta -o out/hiv1_pol.fasta
+
+# A list, with the intra-host SNV table and a line per accession
+disassembler walk --input accessions.txt --ref queries/markers/zika_ns5.fasta -o out/zika_ns5.fasta \
+    --snv-table --accession-table
 ```
+
+`-o` names a file: the alignment. The summary is written beside it as
+`<-o stem>.summary.json`, and every on-request output is named after it the same way
+(`out/zika_ns5.snvs.tsv`, `out/zika_ns5.accessions.tsv`) unless its flag is given a path. The
+directory is created if it does not exist.
+
+**What `disassembler walk` adds to the binary.** The binary reads a bare accession list. Through
+`disassembler walk`, `--input` also takes what a discovery search wrote, recognised by content:
+a kmindex JSON (one file, several shard files, or a directory of them), a LexicMap table, or
+any tab-separated table with an `accession` column; `-` reads standard input. The run prints
+what it recognised and how many accessions came out, and walks them highest score first, which
+is the order `stratify` writes with no bins. A result holding several kmindex records or
+LexicMap queries is walked whole, with a warning naming them; to walk one, write its list with
+`disassembler stratify --target` (see [`stratify.md`](stratify.md)). `disassembler walk` also
+takes `--walker-bin`, checks that the binary is new enough for this command line, and passes
+its own version on, which the summary records as `tool.disassembler`.
 
 GraphAligner 1.0.17b must be on `PATH`, or named with `--graphaligner <PATH>` (see
 [`notes/graphaligner_end_clipping.md`](notes/graphaligner_end_clipping.md) for why that version).
@@ -64,19 +91,19 @@ if it is not 1.0.17b.
 `disassembler` finds the walker through `--walker-bin`, then `DISASSEMBLER_WALKER_BIN`, then
 `PATH`, then `walker/target/release/logan-walker` in a source checkout.
 
-To reproduce the original one-haplotype-per-accession behaviour (the golden fixtures' setting),
-use `--prune-frac 0.0 --no-prefer-majority --no-emit-alts`.
+To reproduce the original one-haplotype-per-accession behaviour (the golden fixtures' first
+set), use `--prune-frac 0.0 --no-prefer-majority`.
 
 ### The reference the aligner sees
 
-The query file is read once, at startup, and GraphAligner is handed the record the walker
+The reference file is read once, at startup, and GraphAligner is handed the record the walker
 parsed rather than a copy of the file: `>{record id}` followed by one line of uppercased
 sequence, where the record id is the header's first token. Whitespace inside the sequence is
 gone and case is folded, so the aligner and the anchoring stage see the same bases by
 construction, and a header that GraphAligner would mis-parse never reaches it.
 
-That also makes a query readable once enough. `-q <(zcat ref.fa.gz)`, `-q /dev/stdin` and
-`cat panel.fa | logan-walker -q /dev/stdin` all work, for any number of records.
+That also makes a reference readable once enough. `--ref <(zcat ref.fa.gz)`, `--ref /dev/stdin`
+and `cat panel.fa | logan-walker --ref /dev/stdin` all work, for any number of records.
 
 ### The alignment is checked against the graph
 
@@ -98,6 +125,137 @@ The path column is read strictly for the same reason: `>` or `<` then a unitig i
 `*` for "no alignment". Anything else fails the accession rather than being skipped, because a
 row the walker cannot read must not become a shorter walk.
 
+## The alignment
+
+The walker's default output is an alignment, not a set of loose sequences. Every primary is
+placed on one reference's coordinates, the *grid reference* (the first reference record,
+unless `--grid-ref <ID>` names another), in the conventions the tiler uses
+([`tiler.md`](tiler.md#outputs)), so one reader, and `disassembler sieve`, serve both engines.
+
+```text
+>REFERENCE_hiv1_pol len=2739 count=1 type=reference
+>haplotype_00001 count=1 freq=1.00000 tag=variant_rank_1
+```
+
+### Rows
+
+A row is the reference's length. Each column holds the base the primary has at that reference
+position, and `-` where it has none: a deletion, or a position the primary does not reach. An
+insertion has no column, so it is carried beside the row, in the header (`indels=1961_1962insG`)
+and in the accession table. Indels are written in the tiler's 1-based notation
+(`685_686insT`, `2316_2321del`, `709del`). The row, its indels and its span reproduce the
+primary exactly; that is tested as an invariant, and `--reconstructed` writes the primaries
+themselves, off the grid, when you want them.
+
+The primary is placed by an exact affine-gap alignment of the whole primary onto the grid
+reference: match +1, mismatch -2, a base that is not A, C, G or T 0, gap open 12, gap extend
+1. A mismatch costs twice an extension, so a run of mismatches is never rewritten as a
+deletion beside an insertion. The alignment may start and stop within 10 bases of where the
+graph alignment said the primary starts and stops on the reference, and what lies outside is
+uncovered rather than deleted, so it is never charged. Among placements that score the same,
+a gap goes on a codon boundary of a coding reference when one of them has it there.
+
+A placement is believed only if at least 60% of the primary's bases sit in a column and match
+it. One that does not is tried again with its ends free, and failing that the accession is
+`unplaced`: it was reconstructed, it is in `--reconstructed`, and it is not in the alignment.
+The accession table's `detail` says why (too unlike the grid reference, a reference that is
+[off the grid](#several-references), or an alignment over the 256 MiB budget).
+
+**The SNV table and the VCFs take their positions from the same placement**, so a VCF position
+and an alignment column cannot disagree about where a site is.
+
+### `--align-aa`
+
+Nucleotide scoring puts a gap where it costs least, which is beside a substitution as readily
+as on a codon boundary. A row can then carry a codon with one or two `-` in it, which a
+codon-aware analysis reads as a frameshift that is not there. `--align-aa` decides the gaps by
+aligning translations instead. The nucleotide placement runs first and gives the reading
+frame; the primary's translation is then aligned to the reference's (BLOSUM62, gap open 11,
+extend 1), and the gaps are threaded back as whole codons.
+
+A primary that cannot be read in one frame, because one of its indels is not a multiple of
+three, keeps its nucleotide placement, and the accession table says so
+(`aln_mode = aa_fallback_nt`, against `aa` and `nt`). The flag needs a coding grid reference.
+On the shipped spike panel, whose ten strains carry the deletions and the insertion that
+split codons under a nucleotide aligner, every strain places against Wuhan with no split
+codon in this mode.
+
+It is off by default: the nucleotide placement is the one whose mismatches are fewest, and
+moving a gap onto a codon boundary can cost a few.
+
+### The clean rules
+
+A row is in the alignment only if it is *clean*. The rules are the tiler's, applied by a
+second implementation that is held to the same answers by a shared set of cases
+(`tests/fixtures/clean_rules.tsv`):
+
+| status | rule |
+|---|---|
+| `CLEAN_FULL_LENGTH` | in frame, and at most `--max-internal-stops` premature stops |
+| `FLAGGED_FRAMESHIFT` | the reading frame stays shifted for 30 reference bases or more, or to the end of the gene. Indels that restore the frame sooner are treated as in-frame |
+| `FLAGGED_PREMATURE_STOPS` | in frame, but more than `--max-internal-stops` premature stops. The indels that are not part of a frameshift are applied first, so a stop formed across an indel is found |
+
+- **The frame rule comes first**, so a row with both is reported as the frameshift.
+  `--allow-frameshifts` waives the frame rule and nothing else; the stop rule still applies.
+- **An indel within 10 bases of either end of the row is reported as `(edge)` and not
+  trusted**: there is too little sequence beyond it to tell an indel from a ragged end. It is
+  not part of the frame rule, and not part of what makes two haplotypes different.
+- **The genetic code is `--genetic-code`** (default 11). The shipped *C. auris* ERG11 marker
+  needs `12`. The coding body is everything before the final stop codon when the reference
+  ends in one; a reference ending in a sense codon, as a polyprotein segment does, has its
+  last codon scanned like any other.
+- **The reference is checked before anything is fetched.** A grid reference with its own
+  in-frame stop under the selected code is refused, naming the codons. One whose length is not
+  a multiple of 3 is treated as non-coding, with a warning. `--non-coding` says so
+  deliberately: no frame rule and no stop rule, so every placed row is clean.
+- **Coverage is not one of these rules.** The walker's coverage gate is `--min-cov`, applied
+  to the walk itself: an accession under it is `no_path` and has no row at all. There is no
+  partial tier.
+- **`mixed` is not one of them either.** A primary that crosses two or more two-allele sites
+  is counted and marked ([below](#what-the-primary-is)), and stays in the alignment.
+
+The flagged rows are written by `--flagged`, each labelled with why
+(`flag=FRAMESHIFT indels=...`, `flag=PREMATURE_STOPS stops=1 codons=429`).
+
+### Codon QC
+
+Beside the verdict, the accession table reports what each row looks like codon by codon. None
+of it is a gate:
+
+| column | meaning |
+|---|---|
+| `ins_bases` | bases the sample has that the grid has no column for |
+| `internal_gap_runs` | the length of each run of `-` with a base on both sides |
+| `split_codons` | the codons holding one or two `-`, numbered from 1 |
+| `frameshift` | 1 when the frame rule found a shift, whether or not `--allow-frameshifts` waived it |
+| `n_stops`, `stop_codons` | the premature stops, by reference codon |
+
+A split codon at the very end of a row is usually a primary one or two bases short of the
+reference rather than an indel: `SRR8209082` against HIV-1 *pol* is 2,738 of 2,739 bases, and
+its table row reads `split_codons = 913`, the last codon.
+
+### Collapsing
+
+The default output collapses the clean rows: the reference row, then each distinct row with
+the number of accessions carrying it, most common first, ties in input order. A haplotype is
+its row plus its trusted indels, so two accessions that differ only by an insertion are two
+haplotypes with identical rows and different headers. The one identical to the reference is
+tagged `tag=WT`. `haplotype_id` in the accession table says which row each accession joined.
+
+`--per-accession` writes the same alignment before collapsing, one row per clean accession in
+input order:
+
+```text
+>REFERENCE_hiv1_pol len=2739 type=reference
+>SRR8209082 cov=0.9996 pid=97.52 status=CLEAN_FULL_LENGTH
+```
+
+`cov` and `pid` here are measured on the grid (the accession table's `grid_cov` and
+`grid_pident`). The alignment holds primaries only. The intra-host alternatives are
+deliberately kept out: each would enter as an independent taxon and inflate apparent
+diversity, and two records from one sample are not two independent observations. They have
+their own outputs (`--alts`, `--snv-table`, `--vcf-dir`).
+
 ## What the primary is
 
 `<ACC>_primary` is the **majority-consensus path** through the accession's subgraph, not a
@@ -111,14 +269,16 @@ alleles is a connected path,
 and the walk chooses at each site independently. A sample carrying strain A at 60% over the 5'
 half and strain B at 60% over the 3' half yields a primary that matches neither.
 
-So the walker reports what the route passed through, in the FASTA header where the sequence is:
+So the walker reports what the route passed through, per accession, in the accession table
+and in the header of the reconstructed sequence:
 
-- `min_vaf=` is the lowest frequency of any allele this sequence carries, measured at its own
-  fork. `vaf=` beside it is the constant 1.0 that primaries have always carried and is kept
-  for one release; `min_vaf=` is the measured one.
-- `mixed=1` appears when the route crosses **two or more** two-allele sites, which is the point
-  at which the published sequence is a combination nothing in the data links. One such site is
-  a variant, not a phasing problem, and is not flagged.
+- `min_vaf` is the lowest frequency of any allele this sequence carries, measured at its own
+  fork. (`vaf=` beside it in the `--reconstructed` header is the constant 1.0 that primaries
+  have always carried and is kept for one release; `min_vaf=` is the measured one.)
+- `mixed` is 1 (` mixed=1` in the header) when the route crosses **two or more** two-allele
+  sites, which is the point at which the published sequence is a combination nothing in the
+  data links. One such site is a variant, not a phasing problem, and is not flagged.
+  `two_allele_sites` is the count.
 - A site counts only when its second allele is a **substitution** that rejoins the route. A
   length-changing branch in a de Bruijn graph is usually an artifact rather than a second
   population: 190 of 203 length-changing calls across the project's panel are plus or minus
@@ -126,16 +286,15 @@ So the walker reports what the route passed through, in the FASTA header where t
   stretch of graph. `ERR2028820`, the clonal control gated in `bench/golden/`, has four
   branches clearing both frequency floors and all four are length-changing or never rejoin, so
   a looser rule would have labelled it a mixture.
-- `summary.json` carries the same numbers per record as `variants.two_allele_sites` and
-  `variants.min_site_vaf`, and `cohort.mixed` counts the accessions flagged.
+- The summary's `cohort.mixed` counts the accessions flagged.
 
-Both are measured whatever the output flags say, including under `--no-emit-alts`: a mixture
-flag that is only computed when alternatives were requested would read `mixed=0` on a sequence
+Both are measured whatever outputs were asked for, with or without `--alts`: a mixture flag
+that is only computed when alternatives were requested would read `mixed=0` on a sequence
 nothing examined.
 
 What to do with a flagged record depends on the question. For a selection analysis, excess
-substitutions in a mixed record are not one organism's divergence, and
-`alt_haplotypes.fasta` and the VCF carry the alleles it had to choose between.
+substitutions in a mixed record are not one organism's divergence, and `--alts` and the VCF
+carry the alleles it had to choose between.
 
 ## The prune pass
 
@@ -157,7 +316,7 @@ sibling the aligner could have gone that way, and the unitig is a droppable alte
 there is not, the unitig is the gene, thinly covered. The ends of a route count as having no
 sibling, because there is nothing there to choose between.
 
-When the prune is refused anyway, the record says so as `bias_uncorrected`.
+When the prune is refused anyway, the accession table says so as `bias_uncorrected`.
 
 The floor is `max(--prune-frac x depth, --prune-min-abund)`. The two settings are separate,
 and `--min-abund` is neither of them: it gates which branches count as alleles, and a run that
@@ -175,22 +334,37 @@ the gene is cut into short high-coverage pieces by its own variation. Measured o
 15,000x and a k-mer-weighted median gives 91.7x, which collapses the floor to `--min-abund`
 and stops the prune removing anything at all.
 
-## Multi-anchor mode
+## Several references
 
-Give the walker more than one reference, by repeating `-q` or with a FASTA that holds several
-records, and it runs in multi-anchor mode. This is meant for a panel of strains of the same gene,
-such as `panels/sarscov2_spike_11strains.fa`:
+Give the walker more than one reference, by repeating `--ref` or with a FASTA that holds
+several records, and each accession is reconstructed against the reference that fits it best
+(multi-anchor mode). This is meant for a panel of strains of the same gene, such as
+`panels/sarscov2_spike_11strains.fa`:
 
 - the anchor pool is the union of all references' k-mers, so one subgraph is extracted per
   accession;
 - the reference set is aligned through that subgraph, giving one candidate haplotype per
   reference;
-- one candidate becomes the primary, chosen by `--primary-metric`, and its header carries
-  `anchor=<reference id>`. Every candidate's numbers are in the summary JSON under
-  `"candidates"`, so a downstream tool can re-rank.
+- one candidate becomes the primary, chosen by `--primary-metric`. The accession table's
+  `anchor` column names the reference that won, and its `candidates` column lists every
+  reference tried as `id:ref_cov:pident`, the winner first, so a downstream tool can re-rank.
+  The per-accession, flagged and reconstructed FASTA headers carry `anchor=<reference id>`.
 
 The choice matters for more than the tag: GraphAligner walks the graph differently against
 each reference, so the primary's sequence depends on which reference wins.
+
+**One grid for the whole run.** Whichever reference a primary was reconstructed against, it
+is placed on the grid reference, so the alignment, the SNV table and the VCFs of a
+multi-reference run share one coordinate system. `gene` in the SNV table and `CHROM` in the
+VCFs name the grid reference, and the table's `anchor` column and the VCF's `ANCHOR` field
+name the reference that won. Before 0.2.0 each accession's positions were in its own winning
+reference's coordinates, and sites could only be compared within one reference.
+
+Each other reference is aligned to the grid reference once, at startup, to learn where its
+positions fall. A reference too unlike the grid reference for that (under 60% of its bases
+matching) is *off the grid*: the run warns at startup, naming it, and a primary reconstructed
+against it is reported as `unplaced` and left out of the alignment. It is still in
+`--reconstructed`.
 
 **One gene per pool.** Multi-anchor mode ranks every reference against every other and keeps
 one primary per accession, so a pool holding two different genes reports whichever scored
@@ -209,13 +383,13 @@ reference, and then drive pruning, majority correction, the alternatives and eve
 coordinate. From 0.2.0 the walker subtracts the ambiguous bases in the aligned window from the
 match count before anything ranks on it. The correction is exact for an ambiguous base aligned
 as a match and conservative otherwise, so it never overstates identity. This matters for the
-shipped panel: in `queries/master_planetary_targets.fasta`, `ebola_gp_var2` is 42% ambiguous
-and `zika_ns5_var3` is 24%.
+shipped catalogue: in `queries/master_planetary_targets.fasta`, `ebola_gp_var2` is 42%
+ambiguous and `zika_ns5_var3` is 24%.
 
 **Tied references are decided by depth, not by panel order.** When a sample holds two strains
 that each match a panel record, both candidates score the same and before 0.2.0 the record
 listed first in the file won, so a 5% strain could be published as the primary while the 95%
-strain left no trace: `--prefer-majority` cannot repair it, because it skips a fork whose
+strain left no trace: the majority correction cannot repair it, because it skips a fork whose
 taken branch is below `--min-vaf`. References scoring within `--primary-tie-eps` (default
 0.002, measured as a fraction of the metric) of the best are now treated as tied, and the
 deepest route among them wins. Equal depths keep the old order, so a true tie still goes to
@@ -225,7 +399,7 @@ the first reference in the pool. `--primary-tie-eps 0` restores the pre-0.2.0 be
 
 | metric | ranks by | trade-off |
 |---|---|---|
-| `matched` (default) | the fraction of the reference's own bases the alignment matched, then identity | never above 1.0; a reference loses for every base of its own the walk misses or mismatches, **and for every ambiguous base it carries** (see below) |
+| `matched` (default) | the fraction of the reference's own bases the alignment matched, then identity | never above 1.0; a reference loses for every base of its own the walk misses or mismatches, **and for every ambiguous base it carries** (see above) |
 | `cov` | walked length / reference length, then identity | not capped at 1.0, so a reference shorter than the sample's gene (one with a deletion the sample lacks) beats an exact match |
 | `pident` | identity, then coverage | can prefer a truncated walk that matches its reference cleanly over a full-length one |
 | `cov_x_pident` | coverage x identity | inherits `cov`'s bias toward shorter references |
@@ -235,14 +409,8 @@ SARS-CoV-2 run on the 11-strain spike panel tagged 62% of primaries Omicron XBB.
 JN.1, the two shortest references; `matched` gives 43% Delta and 26% BA.2, the cohort's real
 mix. To reproduce output from a run made before 0.1.1, pass `--primary-metric cov`.
 
-Every reference record needs a distinct id: the walker stops if two records, or two `-q`
+Every reference record needs a distinct id: the walker stops if two records, or two `--ref`
 files, share one.
-
-VCF and `snvs.tsv` positions are in the coordinates of the reference each accession's primary
-was reconstructed against: `CHROM` (VCF) and `gene` (`snvs.tsv`) name that reference. In a
-multi-anchor run, compare sites across accessions only within one reference, or map them to a
-common one first. The codon MSA needs a single reference; `reconstruct` uses the first `-q`
-unless `--msa-reference` is given.
 
 ## Offline cache
 
@@ -262,16 +430,16 @@ one it stays. So the cache trades disk for network, and it keeps everything it d
 20,000-accession SARS-CoV-2 run left about 100 GB behind.
 
 ```bash
-# Fill the cache, no analysis (wraps logan-walker --fetch-only)
-disassembler fetch -l accessions.txt --unitigs-cache ./unitigs/
+# Fill the cache, no analysis
+disassembler walk --fetch-only --input accessions.txt --unitigs-cache ./unitigs/
 
 # Then run as often as needed with no network
-disassembler walk -l accessions.txt -q queries/markers/zika_ns5.fasta -o out/run1 \
+disassembler walk --input accessions.txt --ref queries/markers/zika_ns5.fasta -o out/run1.fasta \
     --unitigs-cache ./unitigs/ --offline
 ```
 
-`fetch` skips accessions already in the cache; delete a file to refetch it. The composites take
-the same two flags.
+`--fetch-only` needs no reference and skips accessions already in the cache; delete a file to
+refetch it. (Through 0.1.x this was the separate `disassembler fetch`.)
 
 ### Accessions with nothing to cache
 
@@ -330,7 +498,7 @@ the sidecar, so the confirming answer is a 304 with no body: a cache that is sti
 costs one round trip per accession and no transfer. It needs `--unitigs-cache`, and it is
 refused with `--offline`, which forbids the network it depends on.
 
-What it records, per accession, in `payload.revalidated`:
+What it records, per accession, in the accession table's `revalidated` column:
 
 | value | meaning |
 |---|---|
@@ -341,18 +509,23 @@ What it records, per accession, in `payload.revalidated`:
 
 `replaced` is the one to alert on, and it is printed to stderr as well. `unavailable` is
 deliberately not fatal: a cached object is still a usable analysis, and turning a network blip
-into a lost cohort would be the worse answer. The field is absent when the flag was off, so
+into a lost cohort would be the worse answer. The column is empty when the flag was off, so
 "not asked" and "asked, and fine" stay different answers.
 
 It is off by default because it is a round trip per accession that a run which trusts its
 cache should not have to pay. Reach for it when a result has to be defensible, not on every
 iteration.
 
-`fetch` also writes `fetch.summary.json` into `--out-dir`, listing every accession with the
-size and sha256 of the bytes that landed in the cache, plus the `ETag` and `Last-Modified` of
-each object it downloaded. That is what makes a filled cache a frozen input you can cite rather
-than a directory of files: see [Input provenance](#input-provenance). The file is written even
-when the fetch fails, so a partial cache is still accounted for.
+### What a fetch records
+
+`--fetch-only` writes a summary too: at `-o` when one is given, which under this flag names the
+summary itself, and otherwise at `<unitigs-cache>/fetch.summary.json`. Its `inputs.objects`
+carries the number of objects now in the cache, their total size, and one digest over all of
+them. With `--accession-table` it also writes a line per accession with the size and sha256 of
+the bytes that landed in the cache and the object's `ETag`. That is what makes a filled cache a
+frozen input you can cite rather than a directory of files: see
+[Input provenance](#input-provenance). Both are written even when the fetch fails, so a partial
+cache is still accounted for.
 
 ## Choosing the size cap
 
@@ -390,17 +563,16 @@ A cached file over `--max-size-mb` is skipped as `too_large`, exactly as a downl
 object would be. That is not a memory argument: a cache hit costs a file handle, and nothing in
 the walk scales with accession size.
 
-It stays because the flag names a property of the accession, not of the transport. It is
-threaded from the `disassembler` pipelines into every walk, so if the cache ignored it, a warm
-run and a cold run of the same command over the same list would include different accessions,
-and `summary.json` records the cap but not the cache's history, so nothing in the output could
-explain the difference. `disassembler fetch` has its own `--max-size-mb`, which makes filling a
-cache at a high cap and walking at a low one a supported thing to do; this is what makes the
-walk's cap the one that decides.
+It stays because the flag names a property of the accession, not of the transport. If the
+cache ignored it, a warm run and a cold run of the same command over the same list would
+include different accessions, and the summary records the cap but not the cache's history, so
+nothing in the output could explain the difference. `--fetch-only` takes `--max-size-mb` too,
+which makes filling a cache at a high cap and walking at a low one a supported thing to do;
+this is what makes the walk's cap the one that decides.
 
-The practical consequence: if you populated a cache with `disassembler fetch --max-size-mb
-20000` and the walk skips those accessions, raise the walk's cap to match. The skip names the
-flag and the size that tripped it.
+The practical consequence: if you populated a cache with `--fetch-only --max-size-mb 20000`
+and the walk skips those accessions, raise the walk's cap to match. The skip names the flag
+and the size that tripped it.
 
 ### Not the structural ceiling
 
@@ -419,28 +591,36 @@ the response to say it changed. They do get replaced: a 5,000-key sample across 
 on 2026-11-16 found 3.1% of objects rewritten since the 2024-03 bulk load, in waves dated
 2025-12-10, 2025-12-14 and 2026-02-08.
 
-So every accession's record in the summary carries a `payload` block naming the bytes it was
-built from: where they came from, how many there were, their SHA-256, and the object's `ETag`,
-`Last-Modified` and fetch clock where an HTTP response supplied them.
+So every run records the bytes it was built from, at two levels:
+
+- **The summary's `inputs.objects`** holds the number of objects read, their total size, and
+  one sha256 over all of them (of the lines `<accession>\t<object sha256>`, sorted by
+  accession). Two runs read the same inputs if and only if these digests match, and the
+  summary stays a few kilobytes whatever the size of the cohort.
+- **The accession table** (`--accession-table`) holds, per accession, where the bytes came
+  from (`source`), how many there were (`bytes`), their `sha256`, and the object's `etag`
+  where one is known. When two digests differ, the two tables say which accession moved, and
+  the summary's digest can be recomputed from the table.
+
 [`summaries.md`](summaries.md) defines the fields; two of them decide what you can do with
 them:
 
 - **`sha256`** is of the compressed bytes exactly as read, which are byte-identical to the S3
   object and to the cache file. It is the member that works on every path, because a cache hit
-  and an `--offline` run have no HTTP response to take headers from. Two runs consumed the same
-  input if and only if these match.
+  and an `--offline` run have no HTTP response to take headers from.
 - **`etag`** is the object's own identifier, and below S3's 5 GB single-PUT limit it is the MD5
   of the content, which `--max-size-mb` keeps every ingested object inside. So it is directly
   comparable with what the bucket serves today.
 
-To check whether a cohort's inputs have moved since a run, compare each record's `etag` against
+To check whether a cohort's inputs have moved since a run, compare each row's `etag` against
 a `HEAD` of its object. The bucket honours conditional requests, so `If-None-Match: "<etag>"`
 returns `304` when the object is unchanged and the full body when it is not. `--revalidate`
 does this for you on every cache hit.
 
-A `too_large` skip carries a `payload` too, with the size that decided it, taken from
+A `too_large` skip has a row too, with the size that decided it in `bytes`, taken from
 `Content-Length` before any body was transferred or from the cached file, and its `detail` says
-which limit was reached.
+which limit was reached. `Last-Modified` and the fetch time are kept in each cached object's
+`.provenance` file and are no longer reported per run.
 
 ### When a fetch goes wrong
 
@@ -462,8 +642,8 @@ for that accession.
 ## Reproducibility
 
 - **Input bytes.** See [Input provenance](#input-provenance). Reproducing a run means
-  reproducing its inputs first, and the summary's per-accession `sha256` is what makes that
-  checkable rather than assumed.
+  reproducing its inputs first, and the summary's digest, with the table's per-accession
+  `sha256`, is what makes that checkable rather than assumed.
 - **GraphAligner threads.** GraphAligner is not deterministic with more than one thread: on
   `SRR8209082`, `-t 1` scored 2691 on every run, while `-t 2` gave 2686 or 2691 and five runs
   produced two different primaries. Keep `-t 1` and get parallelism from `-w`.
@@ -471,9 +651,10 @@ for that accession.
   subgraph, and 1.0.19 and later drop the final query base. The output and the golden fixtures
   are pinned to 1.0.17b.
 - **The golden gate.** `bench/check_golden.sh` runs two sets. The default-flag set gates every
-  output of all three fixture accessions byte for byte. The old-behaviour set runs the walker
-  under `--prune-frac 0 --no-prefer-majority --no-emit-alts` and gates only the bare primary,
-  and there `SRR8209082` (HIV-1 *pol*) is reported rather than gated: its 5-hop neighbourhood
-  is 42% of the whole graph, against 0.06% and 0.02% for the other two, so its **unpruned**
-  route is not reproducible across GraphAligner versions. The default pruning is what settles
-  it. See [`../bench/README.md`](../bench/README.md).
+  output of all three fixture accessions byte for byte, the alignment and the accession table
+  among them. The old-behaviour set runs the walker under `--prune-frac 0
+  --no-prefer-majority` and gates only the bare primary, and there `SRR8209082` (HIV-1 *pol*)
+  is reported rather than gated: its 5-hop neighbourhood is 42% of the whole graph, against
+  0.06% and 0.02% for the other two, so its **unpruned** route is not reproducible across
+  GraphAligner versions. The default pruning is what settles it. See
+  [`../bench/README.md`](../bench/README.md).

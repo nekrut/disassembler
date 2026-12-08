@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """This package refuses a logan-walker older than it needs.
 
+From 0.2.0 that is a walker older than 0.2.0: `walk` speaks its command line, and 0.1.x has
+another. The guard itself is older, and this is why it exists at run time.
+
 The only published 0.1.1 biocontainer, `disassembler:0.1.1--pyhdfd78af_0`, carries
 disassembler 0.1.1 beside **logan-walker 0.1.0**: the recipe floor was `>=0.1.0,<0.2` and the
 image was built three days before walker 0.1.1 reached the channel. Everything run from that
@@ -43,19 +46,25 @@ class TestWalkerVersionFloor(unittest.TestCase):
         return walker_version_error(
             stub(self.dir, f'#!/bin/sh\necho "logan-walker {version}"\n'))
 
-    def test_the_version_in_the_bad_container_is_refused(self):
-        err = self.say("0.1.0")
-        self.assertIsNotNone(err, "walker 0.1.0 must be refused")
-        self.assertIn("0.1.0", err)
-        self.assertIn("pyhdfd78af_0", err, "name the container this is really about")
+    def test_the_floor_is_the_release_whose_command_line_walk_speaks(self):
+        self.assertEqual(MIN_WALKER_VERSION, (0, 2, 0))
+
+    def test_an_old_walker_is_refused_with_both_versions_and_what_to_do(self):
+        err = self.say("0.1.1")
+        self.assertIsNotNone(err, "the last walker with the old command line must be refused")
+        self.assertIn("is logan-walker 0.1.1", err)
+        self.assertIn("needs logan-walker >= 0.2.0", err)
+        self.assertIn("'logan-walker>=0.2.0'`", err, "quoted: a bare >= is a redirect")
+        self.assertIn("cargo build --release", err)
+        self.assertNotIn("biocontainer", err, "that advice was for 0.1.1 beside walker 0.1.0")
 
     def test_the_floor_itself_and_anything_newer_passes(self):
-        for v in (".".join(map(str, MIN_WALKER_VERSION)), "0.1.2", "0.2.0", "1.0.0"):
+        for v in (".".join(map(str, MIN_WALKER_VERSION)), "0.2.1", "0.3.0", "1.0.0"):
             with self.subTest(version=v):
                 self.assertIsNone(self.say(v))
 
-    def test_an_older_minor_and_major_are_refused(self):
-        for v in ("0.0.9", "0.1.0"):
+    def test_an_older_patch_minor_and_major_are_refused(self):
+        for v in ("0.0.9", "0.1.0", "0.1.1", "0.1.9"):
             with self.subTest(version=v):
                 self.assertIsNotNone(self.say(v))
 

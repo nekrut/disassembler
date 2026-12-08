@@ -1,16 +1,17 @@
 # Diversity thinning with the k-mer sieve
 
-`disassembler sieve`, and `--sieve` in the composites, thin a cohort of near-duplicate
-haplotypes before the codon MSA and tree. The MSA and tree are `O(N^2)`, so on a large cohort of
-nearly identical lineages, thinning first can be a large speedup with little loss of
-phylogenetic signal. The sieve is **off by default**; without `--sieve`, the composites behave
-exactly as if it did not exist.
+`disassembler sieve` thins a FASTA or an alignment of near-duplicate sequences to a diverse
+subset. Tree building and most analyses that follow it scale badly with the number of
+sequences, so on a large cohort of nearly identical lineages, thinning first can be a large
+speedup with little loss of phylogenetic signal. It is a separate, optional step: `walk` and
+`tile` never run it.
 
 The sieve is the `l1_pipeline_serial` binary from
 [kmer-diversity-sieve](https://github.com/stevenweaver/kmer-diversity-sieve) (vendored as the
 `extern/kmer-diversity-sieve` submodule, and packaged on Bioconda as `kmer-diversity-sieve`).
 It reads sequences in order and promotes one only if it is novel enough against everything
-already promoted, using MinHash sketches and LSH.
+already promoted, using MinHash sketches and LSH. `disassembler sieve` runs it at gene-scale
+settings and knows the alignments `tile` and `walk` write.
 
 ## What it is not
 
@@ -18,94 +19,109 @@ The sieve is a **lineage-level** reducer. What decides whether a sequence surviv
 absolute divergence from an already-promoted representative, not whether it came from a
 different accession. It is **not** an intra-host SNV tool: sequences that differ by a base or
 two are below the resolution any usable sketch can distinguish. To keep intra-host single-SNV
-variation, use the walker's `--emit-vcf` / `--emit-snv-table` instead (see
+variation, use the walker's `--vcf-dir` and `--snv-table` instead (see
 [`examples/vcf_example.md`](examples/vcf_example.md)).
+
+It also does one thing only. It applies no length or gap gate unless asked to, and it takes no
+reference: what `tile` or `walk` accepted is not re-judged here.
 
 ## Running it
 
 ```bash
-# As a stage of a composite
-disassembler reconstruct -l accessions.txt -q queries/markers/zika_ns5.fasta -o out/zika --sieve
+# On the alignment tile or walk wrote
+disassembler sieve --input zika_ns5.fasta -o zika_ns5.sieved.fasta
 
-# On its own
-disassembler sieve -i out/zika/reconstructed.fasta -o out/zika/sieved.fasta \
-    --ref queries/markers/zika_ns5.fasta
+# On any FASTA, with a completeness gate
+disassembler sieve --input genomes.fasta.gz -o genomes.sieved.fasta --min-len 27000 --max-gap-frac 0.05
 ```
 
-| composite flag | atomic flag | default | meaning |
-|---|---|---|---|
-| `--sieve` | | off | enable the stage |
-| `--sieve-threshold <F>` | `--threshold` | `0.005` | novelty threshold tau. A sequence is promoted only if `1 - maxJaccard >= tau` against the promoted set, so a **higher** tau collapses **more** |
-| `--sieve-sketch <M>` | `--sketch` | `256` | MinHash sketch size. Novelty finer than `1/M` cannot be resolved |
-| `--sieve-min-len <N>` | `--min-len` | a fraction of the shortest reference record (below) | minimum sequence length |
-| `--sieve-max-gap-frac <F>` (`from-lexicmap` only) | `--max-gap-frac` | `0.05`; derived in `from-lexicmap` (below) | the largest share of a sequence that may be gaps (`-`) or other non-ACGT characters |
-| `--sieve-bin <PATH>` | `--sieve-bin` | discovered | path to `l1_pipeline_serial` (from `PATH`, or a build in `extern/kmer-diversity-sieve`) |
-
-The reference is used only to derive `--min-len`, and which fraction of it depends on what the
-cohort came from:
-
-| route | default `--min-len` |
-|---|---|
-| `reconstruct`, `from-kmindex` | `min(0.85, --min-cov)` of the shortest `-q` record, following the walker's own coverage gate |
-| `disassembler sieve`, `from-lexicmap` | 95% of the shortest `--ref` record |
-
-The composites follow the walker because anything the walker published is a reconstruction this
-step is not meant to re-judge: it thins near-duplicates, and a flat 95% drops every haplotype
-between the walker's gate and 95% although the walker and the MSA both accept it, which is
-exactly the walk that stops short of a terminus or the sample with a real in-frame deletion. It
-is the shortest record because in multi-anchor mode each primary is reconstructed against its
-own reference, and there is no margin on top because `cov` is measured against the winning
-anchor, which is at least that long. The atomic `sieve` and `from-lexicmap` have no walker gate
-to follow, so pass `--min-len` explicitly on a cohort the walker produced.
-
-The input and `--ref` can be gzip-compressed; the wrapper decompresses the input into the
-deduplicated copy it hands the binary, which reads only plain FASTA.
-
-### Before the sieve runs
-
-**Duplicates are removed.** Every route removes byte-identical sequences first, keeping the
-first copy, and logs how many it removed. A later copy could never be promoted, but it would
-still feed the binary's admission check, which rejects a sequence as an error when it has far
-more never-seen k-mers than the running mean. Each duplicate adds a zero to that mean, so once
-the binary's 2,000-record warmup is over, a genuinely new lineage looks like an outlier. On four
-C. auris cohorts, the raw input lost 26 to 273 sequences this way; the deduplicated input lost
-none.
-
-**The completeness gate.** The binary drops a sequence shorter than `--min-len`, or one in
-which more than `--max-gap-frac` of the characters are not A, C, G or T. Gaps (`-`) count.
-Walker haplotypes have no gaps, so for them this is a check on N. Tiler rows are on the
-reference grid, with `-` wherever no hit reached, so the same limit acts as a second coverage
-gate: at 5% it dropped 22% of a default C. auris FKS1 cohort, and a third of the distinct
-haplotypes in a SARS-CoV-2 spike cohort, all rows the tiler had already accepted.
-`from-lexicmap` therefore derives the limit from the cohort's own coverage gate, as
-`1 - gate + 0.05`:
-
-| cohort fed to the sieve | coverage gate | default `--sieve-max-gap-frac` |
+| flag | default | meaning |
 |---|---|---|
-| default | `--min-cov` (`0.80`) | `0.25` |
-| `--require-full-length` | `1.0` | `0.05` |
-| `--include-partials` | `--min-cov-partial` (`0.50`) | `0.55` |
+| `-i, --input <FILE>` | | the FASTA or alignment to thin, plain or gzipped |
+| `-o, --output <FILE>` | | the thinned FASTA; the summary is written beside it as `<-o stem>.summary.json` |
+| `--threshold <F>` | `0.005` | novelty threshold tau. A sequence is promoted only if `1 - maxJaccard >= tau` against the promoted set, so a **higher** tau collapses **more** |
+| `--sketch <M>` | `256` | MinHash sketch size. Novelty finer than `1/M` cannot be resolved |
+| `--min-len <N>` | off | drop records shorter than this many characters |
+| `--max-gap-frac <F>` | off | drop records in which more than this share of the characters are not A, C, G or T. Gaps (`-`) and N both count |
+| `--month-partition` | off | judge novelty within each month instead of across the whole input (below) |
+| `--no-dedup` | off | do not drop exact duplicates first (below) |
+| `--sieve-bin <PATH>` | discovered | the `l1_pipeline_serial` executable: `$DISASSEMBLER_SIEVE_BIN`, then `PATH`, then a build in `extern/kmer-diversity-sieve` |
+| `--no-summary` | off | do not write the summary |
+| `--allow-empty` | off | exit 0 when nothing was promoted |
 
-The extra 0.05 leaves room for in-frame deletions, which count as covered but are `-` in the
-row, **and the derived value is never set below the cohort's own worst row**. The tiler counts a
-trusted deletion as covered with no limit, so a clean, full-length row whose deletion is longer
-than 5% of the gene (45 nt in 900) used to be dropped here, by a step documented as
-near-duplicate thinning, with exit 0 and a `6 -> 5 haplotypes` line. Indel alleles are often
-what a cohort is for. The run prints the worst row's share beside the gate it derived. To run
-the atomic `sieve` on a tiler cohort, set `--max-gap-frac` the same way. Either way, the log
-says how many sequences the gate dropped, and for which reason.
+The log shows the binary's exact command line and its own report, then one line of result:
 
-Keeping partial rows has a cost. The sieve compares k-mer sets, so a partial row looks novel
-next to a full-length one it otherwise matches, and is rarely thinned. On the FKS1 cohort above,
-the sieve promoted the same 391 full-length sequences at either limit, plus 1,284 partial rows
-at 0.25; 154 of those matched a promoted full-length row wherever they had a base. To thin
-harder, use `--require-full-length`, or pass a lower `--sieve-max-gap-frac`.
-
-To build the binary from the submodule (a single C source, so only a C compiler is needed):
-
-```bash
-git submodule update --init && (cd extern/kmer-diversity-sieve && make serial)
+```text
+seen (input genomes) : 283
+  DUPLICATE (exact)  : 0  (0.000%)  [--dedup]
+  LOW-QUAL (partial) : 0  (0.000%)  [completeness gate: <0 nt or >100% N]
+  admitted           : 283  (100.000%)
+PROMOTED to L2       : 256  (90.4594% of input, 90.4594% of admitted)
+[✓] sieve: 283 -> 256 records (0 exact duplicates, 0 failed a gate) -> erg11.sieved.fasta
 ```
+
+## On an alignment from `tile` or `walk`
+
+The alignment those tools write is a reference row followed by one row per distinct haplotype,
+most common first. The sieve treats it as what it is:
+
+- **The reference row is passed through, not sieved.** A first record of the form
+  `>REFERENCE_<id> ... type=reference` is withheld from the binary and written first in the
+  output, untouched. It is the coordinate system, not a sample, and as the first record it
+  would otherwise be the representative that every near-identical haplotype collapsed into,
+  the wild type among them.
+- **The wild-type row is always kept.** The haplotype identical to the reference
+  (`tag=WT`) is sieved like any other row and written whether or not it was promoted, in its
+  own place. Greedy thinning keeps the first of each group of near-duplicates, and the wild
+  type is rarely first, so without this a cohort's wild type could disappear into a common
+  single-substitution neighbour. The log says so when it happens, and the summary counts it as
+  `cohort.wildtype_restored`.
+- **Order decides who represents a group.** Records are judged in input order, first come
+  first kept. Because the alignment is ordered by count, the representative kept for a group
+  of near-duplicates is its most common member.
+- **Headers are carried through whole**, so each surviving row keeps its own `count=` and
+  `freq=`. The counts of the rows it absorbed are not added to it, and the reference row's
+  `count=` still says how many accessions were behind the alignment before thinning.
+- **Rows that differ only by an insertion are the same row to the sieve.** An insertion has no
+  column, so two haplotypes can carry identical rows and differ only in their `indels=`
+  header. The sieve compares sequences, so it drops the second as an exact duplicate.
+
+The sieve reads the rows as they are, gaps included. Sequences come out upper-cased, one line
+per record.
+
+## Before the sieve runs
+
+**Exact duplicates are dropped first**, keeping the first copy, and the report says how many.
+A later copy could never be promoted, so this changes nothing in the result; it saves the
+binary sketching the same sequence again. `--no-dedup` turns it off, which matters only
+together with `--month-partition`, where a copy then survives in each month it appears in.
+
+**No completeness gate unless asked for.** `--min-len` and `--max-gap-frac` are both off by
+default. Through 0.1.x the wrapper derived both, and they then acted as a second, undeclared
+coverage gate on rows the engine had already accepted. A tiler row is on the reference grid,
+with `-` wherever no hit reached, so a 5% gap limit dropped 22% of a default *C. auris* FKS1
+cohort, and a third of the distinct haplotypes in a SARS-CoV-2 spike cohort; a clean,
+full-length row with an in-frame deletion longer than 5% of the gene went the same way, in a
+step documented as near-duplicate thinning. Set the gates when the input is a FASTA nobody has
+gated yet, such as whole genomes with dropouts.
+
+Leaving partial rows in has a cost worth knowing. The sieve compares k-mer sets, so a row with
+a hole in it looks novel next to a full-length one it otherwise matches, and is rarely
+thinned. On a per-accession FKS1 cohort, the sieve promoted the same 391 full-length sequences
+with or without the partial rows, plus 1,284 partial rows when they were let in; 154 of those
+matched a promoted full-length row wherever they had a base. To thin harder, tile with
+`--require-full-length`, or pass `--max-gap-frac`.
+
+**Novelty is judged across the whole input.** The binary can bucket novelty by month, read
+from a header of the form `name|YYYY-MM-DD` (the field after the first `|`), which suits a
+dated archive: a lineage is then kept once per month it circulates in. `disassembler sieve`
+turns that off by default, because a gene cohort has no dates and an accidental `|2024-01` in
+a header would silently change what survives. `--month-partition` hands it back. The run then
+prints how many records carry a month and how many months there are, records without one
+share a bucket, and a run in which no header carries a month says so and changes nothing.
+
+The input can be gzip-compressed. The wrapper hands the binary a plain copy without the
+reference row, in a scratch directory beside the output that is removed when the run ends.
 
 ## Choosing the threshold
 
@@ -140,7 +156,7 @@ Measured at the wrapper defaults:
 **Rule of thumb:** look at your cohort's median pairwise divergence. Below about 0.5%, the sieve
 can help; between 0.5% and 1%, it might; above 1%, it is either a no-op or a signal-losing
 collapse. Sweep tau on your own data before trusting a setting, and expect the sieve to pay off
-only when the cohort is large enough for the MSA and tree to dominate the run time.
+only when the cohort is large enough for the steps after it to dominate the run time.
 
 The full calibration study, with the measured transition curves and the reproduction commands,
 is in [`notes/sieve_calibration.md`](notes/sieve_calibration.md).
@@ -149,43 +165,69 @@ is in [`notes/sieve_calibration.md`](notes/sieve_calibration.md).
 
 | file | contents |
 |---|---|
-| `<output>.fasta` | the promoted haplotypes |
-| `<output>.summary.json` | the run, in the shared format of [`summaries.md`](summaries.md) |
+| `-o <FILE>` | the reference row when the input had one, then the kept records in input order |
+| `<-o stem>.summary.json` | the run, in the shared format of [`summaries.md`](summaries.md) |
 
-`discards.records` carries `exact_duplicates`, `shorter_than_min_len`, `too_gappy` and
-`not_promoted`, `cohort` carries the admission rate, and `records[]` names each promoted
-haplotype by id and sequence hash. The summary is written on every exit path, including the
-failures, and is new in 0.2.0: before it, this stage produced no machine-readable output at all.
+`discards.records` carries `exact_duplicates` (null under `--no-dedup`, where copies are not
+counted apart), `failed_gates`, `no_kmers` and `not_promoted`. `cohort` carries the records in,
+unique and promoted, whether a reference row was carried through, `wildtype_restored`, and
+under `--month-partition` how many records are dated and how many months there are.
+`tool.external` names the sieve binary, its version and its path. The summary holds no record
+ids: the output FASTA is the list. It is written on every exit path, failures included, unless
+`--no-summary` is given.
+
+## Exit status
+
+| exit | when |
+|---|---|
+| `0` | the thinned FASTA was written |
+| `1` | the input could not be read, or nothing was promoted and `--allow-empty` was not given. An output from an earlier run is left as it was |
+| `2` | the command line could not be understood |
+| `127` | the sieve binary could not be found, or is older than this wrapper needs |
+| `128+N` | the sieve binary was killed by signal N |
+
+## The binary
+
+`disassembler sieve` needs kmer-diversity-sieve **0.3.0 or later**, for the options it calls
+the binary with (`--dedup`, `--no-month-partition`, `--emit-by-record`, `--output`). It asks
+the binary for its version before using it and stops with exit 127, saying which version it
+needs, when the one it found is older. To build it from the submodule (a single C source, so only a C
+compiler is needed):
+
+```bash
+git submodule update --init && (cd extern/kmer-diversity-sieve && make serial)
+```
 
 ## Limits and behaviour worth knowing
 
-**The binary's admission gate is disarmed.** It has a second gate besides novelty: after a
-warm-up it rejects a record whose count of never-seen k-mers is a statistical outlier, and a
-rejected record is never sketched, promoted or added to the k-mer table, so the rest of its
-clade goes with it. The wrapper does not arm it, because the cut-off it imposes is a property
-of the file rather than of the biology: the band is `mean + 5*sd` over the running singleton
-counts, and the first record alone contributes about fifty times what a later one does, so
-there is no divergence a user can stay under. Measured on one 2,100-record cohort, a lineage 3%
-divergent placed after record 2,000 was dropped and the same lineage placed first was kept.
-Deduplication is therefore a speed-up and a memory saving, not a correctness fix.
+**The binary's admission gate is off.** It has a second gate besides novelty: after a warm-up
+it rejects a record whose count of never-seen k-mers is a statistical outlier, and a rejected
+record is never sketched, promoted or added to the k-mer table, so the rest of its clade goes
+with it. The binary leaves it off unless given `--warmup`, and the wrapper never arms it,
+because the cut-off it imposes is a property of the file rather than of the biology: the band
+is `mean + 5*sd` over the running singleton counts, and the first record alone contributes
+about fifty times what a later one does, so there is no divergence a user can stay under.
+Measured on one 2,100-record cohort, a lineage 3% divergent placed after record 2,000 was
+dropped and the same lineage placed first was kept.
 
-**Headers are not shown to the binary.** It buckets novelty by a month parsed from `|YYYY-MM`
-in the header, so twelve copies of one sequence dated in twelve different months all survived,
-and it selects what to emit by the header's first 255 characters, so two records sharing a
-header were both emitted when only one was promoted and a long header lost its tail. The
-wrapper gives it `>r0`, `>r1`, ... and puts the original headers back afterwards.
-
-**Two upstream limits the wrapper guards rather than fixes.** These are in
-`kmer-diversity-sieve` itself (github.com/stevenweaver/kmer-diversity-sieve), not in this repo:
-
-- the promoted set's LSH index is a fixed 2^20-slot table that is never grown, and lookup
-  stops only at an empty slot, so past about 65,536 admitted records the binary can loop
-  forever at 100% CPU. An input that would admit more than that is refused, with the count,
-  rather than being handed over. Chunking and re-sieving is not a way round it, since the
-  union can exceed the limit again.
-- only the first ~65,550 k-mers of a record are sketched, so two records identical over their
-  first 65.5 kb are judged near-duplicates whatever follows. A longer record earns a warning.
+**The result depends on input order.** Thinning is greedy, so the same records in another
+order can keep a different representative of each group, and near the threshold a different
+number of them. The alignments `tile` and `walk` write are ordered by count, with ties in
+input order, so shuffling the accessions can change which of two equally common haplotypes
+represents a group.
 
 **`-march=native`.** The Makefile builds for the machine that built it, so a binary copied to
-another CPU dies with SIGILL. That is now reported by name, with the rebuild command, rather
-than as "exited -4".
+another CPU dies with SIGILL. That is reported by name, with the rebuild command, rather than
+as "exited -4". The Bioconda build is portable.
+
+## Coming from 0.1.x
+
+- `--sieve` on the composites is gone with the composites: run `disassembler sieve` on the
+  alignment. Their `--sieve-threshold`, `--sieve-sketch`, `--sieve-min-len` and
+  `--sieve-max-gap-frac` are `--threshold`, `--sketch`, `--min-len` and `--max-gap-frac` here.
+- `--ref` is gone. It was used only to derive `--min-len`, which is now off unless given.
+- The wrapper no longer works around the binary. Exact deduplication, the month partition,
+  whole headers and the single output file are options of kmer-diversity-sieve 0.3.0, and the
+  two upstream limits the wrapper used to guard (a hang past about 65,536 promoted records,
+  and sketches that stopped at a record's first 65.5 kb) were fixed in 0.2.0.
+- The summary is schema 3 and no longer lists the promoted records.

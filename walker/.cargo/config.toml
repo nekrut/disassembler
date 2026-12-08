@@ -4,10 +4,11 @@
 # Fixed small batch, same configuration every time. See ../bench/smoke.txt.
 smoke = [
     "run", "--release", "--",
-    "-l", "../bench/smoke.txt",
-    "-q", "../queries/query_hiv1_pol.fasta",
-    "-o", "/tmp/logan-walker-smoke",
-    "-f", "/tmp/logan-walker-smoke/reconstructed.fasta",
+    "--input", "../bench/smoke.txt",
+    "--ref", "../queries/query_hiv1_pol.fasta",
+    "-o", "/tmp/logan-walker-smoke/smoke.fasta",
+    "--reconstructed",
+    "--accession-table",
     "--min-shared-kmers", "3",
     "--fetch-workers", "2",
     "-w", "2",

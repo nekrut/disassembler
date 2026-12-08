@@ -32,7 +32,8 @@ blastn -query <gene>.fasta -db <ACC>.db \
 Then measure, from the BLAST hits at 90% identity or better: the longest single contiguous
 alignment, the largest fraction of the gene any single contig covers, and how many contig
 fragments it takes to tile the gene. Compare against the walker primary
-(`logan-walker -a <ACC> -q <gene>.fasta --no-emit-alts`) on the same accession.
+(`logan-walker -a <ACC> --ref <gene>.fasta -o <FILE> --reconstructed`; when this was measured,
+under 0.1.x, the spelling was `-q <gene>.fasta --no-emit-alts`) on the same accession.
 
 `blastn`, `makeblastdb`, `GraphAligner` and `zstd` are all in `environment.yml`.
 
@@ -89,7 +90,7 @@ Contigs are 15 to 33 times smaller than unitigs (2 to 7 MB against hundreds of M
 a clonal target that assembles cleanly, pulling the contig is cheaper and equivalent, and the
 smaller file also dodges the size cap that dropped `SRR6252011`. The unitig walk earns its cost
 on diverse samples and by keeping the intra-host variation recoverable
-(`--emit-alts`, `--emit-vcf`); on clonal ones a contig pull would do.
+(`--alts`, `--vcf-dir`); on clonal ones a contig pull would do.
 
 See [`intra_accession_variance.md`](intra_accession_variance.md) for the
 related finding on how the primary itself is chosen.

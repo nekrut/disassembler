@@ -1,13 +1,16 @@
 # The k-mer diversity sieve is calibrated for archives, not for gene cohorts
 
 **Status:** characterised 2026-09-21; wrapper defaults revised 2026-09-23 after cross-cohort
-topology measurements. `disassembler` now defaults to `--sieve-threshold 0.005 --sieve-sketch 256`
-(`--threshold` and `--sketch` on `disassembler sieve`) instead of the sieve binary's own
-archive-scale defaults; the sieve binary is unchanged. `--sieve` itself remains off by default.
+topology measurements. `disassembler sieve` defaults to `--threshold 0.005 --sketch 256`
+instead of the sieve binary's own archive-scale defaults, and that is still current in 0.2.0.
 For the user-facing summary, see [`../sieve.md`](../sieve.md).
 
-This record was written against the original single-script driver, `disassemble.py`, which the
-`disassembler` CLI has since replaced; the sieve flags kept their names in the composites.
+This record was written against the original single-script driver, `disassemble.py`, and
+later the 0.1.x composites, where the sieve was an optional stage switched on by `--sieve`
+and tuned by `--sieve-threshold`, `--sieve-sketch` and `--sieve-min-len`. Those spellings are
+kept below as written. In 0.2.0 the composites are gone and the sieve is only ever its own
+step: read `--sieve` as "run `disassembler sieve`", and `--sieve-threshold` and
+`--sieve-sketch` as its `--threshold` and `--sketch`.
 
 `--sieve` collapses a nine-accession Zika NS5 cohort to a single haplotype at its default
 threshold, discarding the only lineage in the set that carries a non-negligible branch length.
@@ -264,6 +267,11 @@ without the flag is byte-for-byte the same as before. `--k`, `--threads`, `--lim
 `sieve` and `--sieve-max-gap-frac` in `from-lexicmap`, where it defaults to a value derived
 from the cohort's coverage gate, and the wrapper removes exact duplicates before every sieve
 run rather than only in `from-lexicmap`. See [`../sieve.md`](../sieve.md#before-the-sieve-runs).
+
+**Change (0.2.0):** the composites and their `--sieve-*` flags are removed. On `disassembler
+sieve` the two completeness gates, `--min-len` and `--max-gap-frac`, are off unless given, and
+the exact-duplicate pass, the whole-header output and the single novelty bucket are done by
+the binary itself (kmer-diversity-sieve 0.3.0) rather than worked around in the wrapper.
 
 ## 10. Options considered
 

@@ -55,8 +55,7 @@ def _resolved_or_report(walker_bin: str | None) -> str | None:
     if not resolved:
         helptext.fail("walk", not_found_message("walker"), EX_TOOL_NOT_FOUND)
         return None
-    # A binary that exists is not enough: the published 0.1.1 container pairs this package
-    # with logan-walker 0.1.0, and nothing in that walker's outputs says so.
+    # A binary that exists is not enough: an older walker has another command line.
     err = walker_version_error(resolved)
     if err:
         helptext.fail("walk", err, EX_TOOL_NOT_FOUND)

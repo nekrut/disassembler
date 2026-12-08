@@ -24,12 +24,16 @@ Every flag and default is in [`../walker_reference.md`](../walker_reference.md).
 |---|---|---|
 | `--prune-frac <F>` | `0.01` | align once, drop unitigs below F of the gene's depth, align again |
 | `--prefer-majority` / `--no-prefer-majority` | on | at a two-allele site, the primary takes the more abundant allele |
-| `--emit-alts` / `--no-emit-alts` | on | each remaining second allele goes to `alt_haplotypes.fasta` |
+| `--alts [<FILE>]` | file on request | each remaining second allele is recovered and counted on every run; `--alts` writes them to `<-o stem>.alts.fasta` |
 
 Related: `--no-indel-alts`, `--max-alt-indel` (default 30), `--allow-frameshift-alts` (off),
 `--alt-max-detour` (default 100), `--min-abund-frac` (default 0.0, off). The pre-fix behaviour is
-`--prune-frac 0.0 --no-prefer-majority --no-emit-alts`, the flags
+`--prune-frac 0.0 --no-prefer-majority`, the flags the old-behaviour set of
 [bench/check_golden.sh](../../bench/check_golden.sh) runs under.
+
+Flag and file names here follow 0.2.0. The measurements were made with the 0.1.x command
+line, where the alternatives file was `alt_haplotypes.fasta`, written by default
+(`--emit-alts`), and the VCFs came from `--emit-vcf`.
 
 ## 1. The finding
 
@@ -100,8 +104,8 @@ primary carried `TC` at a site where 99.7% of the sample's k-mer coverage says `
 reconverge one step later. Of the 58 credible forks, 8 fail the VAF gate (the walked branch holds
 well under 1%), 50 reconverge further out, and 0 are reported. Conversely, none of the 14 bubbles
 found on `SRR8209082` has its fork on the walked path, since most of a 5-hop neighbourhood is not
-the gene. For intra-host variants, read `alt_haplotypes.fasta` or the `--emit-vcf` output
-([vcf_example.md](../examples/vcf_example.md)), not `bubbles.json`.
+the gene. For intra-host variants, read the alternatives file (`--alts`) or the VCFs
+(`--vcf-dir`, [vcf_example.md](../examples/vcf_example.md)), not `bubbles.json`.
 
 ## 4. It depends on the sample
 
@@ -147,12 +151,12 @@ by resemblance to the reference. `--prefer-majority` compares the two branches a
 (on `SRR8209082`, 8,000x against 3,600x) and moves the primary onto the more abundant one. That
 comparison is local and decisive, where a whole-route average is not (section 7).
 
-### 5.3 `--emit-alts`: report the second allele
+### 5.3 Alternatives: report the second allele
 
 At each fork on the route, both branches must clear the abundance and frequency gates; that "both"
 separates two real populations from the rare-branch sites of section 3. Each surviving site becomes
-one record, the primary with that one allele swapped, in `alt_haplotypes.fasta` rather than the
-main FASTA, because downstream every main-FASTA sequence is an independent taxon. Never more than
+one record, the primary with that one allele swapped, in the alternatives file rather than the
+alignment, because downstream every row of the alignment is an independent taxon. Never more than
 one site per record: a de Bruijn graph cannot say which alternatives share a molecule, so combining
 them would invent sequences ([contigs_vs_unitigs.md](contigs_vs_unitigs.md) on chimeras). Headers
 carry `vaf`, `alt_kaf`, `primary_vaf`, `dlen` and `span`; `inherited_pident` is the primary's.
@@ -238,7 +242,8 @@ which refused 14 accessions that otherwise reconstruct. The default is now 1 GB 
 - `--prefer-majority` (was off): a consensus carrying the rarer base is wrong, and the corrections
   replicate across samples. It changes the sequence feeding a selection analysis, so use
   `--no-prefer-majority` when reproducing an older result.
-- `--emit-alts` (was off): it writes its own file and changes nothing downstream.
+- `--emit-alts` (was off): it writes its own file and changes nothing downstream. (From 0.2.0
+  the alternatives are recovered on every run and the file is on request, `--alts`.)
 - `-t 1` (was 2): at `-t 2`, five identical runs produced two different primaries. Use `-w` instead.
 - `--min-abund-frac` stays 0.0: it never had a panel arm, and pruning leaves it little to target.
 
