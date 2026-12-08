@@ -200,10 +200,12 @@ second implementation that is held to the same answers by a shared set of cases
 - **An indel within 10 bases of either end of the row is reported as `(edge)` and not
   trusted**: there is too little sequence beyond it to tell an indel from a ragged end. It is
   not part of the frame rule, and not part of what makes two haplotypes different.
-- **The genetic code is `--genetic-code`** (default 11). The shipped *C. auris* ERG11 marker
-  needs `12`. The coding body is everything before the final stop codon when the reference
-  ends in one; a reference ending in a sense codon, as a polyprotein segment does, has its
-  last codon scanned like any other.
+- **The genetic code is `--genetic-code`** (default 11). It decides which codons are stops, and
+  what `--align-aa` translates. The shipped *C. auris* ERG11 marker is code 12, which differs
+  from 11 only in reading CTG as Ser and has the same stop codons, so there it matters to
+  `--align-aa` alone. The coding body is everything before the final stop codon when the
+  reference ends in one; a reference ending in a sense codon, as a polyprotein segment does,
+  has its last codon scanned like any other.
 - **The reference is checked before anything is fetched.** A grid reference with its own
   in-frame stop under the selected code is refused, naming the codons. One whose length is not
   a multiple of 3 is treated as non-coding, with a warning. `--non-coding` says so

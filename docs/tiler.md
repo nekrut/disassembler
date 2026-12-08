@@ -81,8 +81,13 @@ as `qcovHSP >= 80%`, even though together they cover all of it.
 
    The genetic code is `--genetic-code` (default 11, bacterial and plant plastid). The shipped
    `queries/markers/candida_auris_erg11.fasta` is from a CTG-clade yeast and needs
-   `--genetic-code 12`, where CTG is Ser and not Leu. The coding body is everything before the
-   final stop codon **when the reference ends in one**; six shipped references are polyprotein
+   `--genetic-code 12`, where CTG is Ser and not Leu. Codes 11 and 12 have the same stop
+   codons, so for that marker the choice changes the amino-acid labels in the catalogue and
+   the summary and nothing else: on the 8,395-accession ERG11 cohort the alignment, the
+   accession table and the flagged rows are byte-identical under either code, while 78 of the
+   283 haplotypes are labelled differently (`L74N` under 11 is `S74N` under 12, and six
+   haplotypes carry an `L74S` under 11 that is no change at all). The coding body is
+   everything before the final stop codon **when the reference ends in one**; six shipped references are polyprotein
    segments that end in a sense codon (`dengue_1_ns5` to `dengue_4_ns5`, `westnile_ns5`,
    `zika_ns5`), and for those the last codon is scanned like any other.
 

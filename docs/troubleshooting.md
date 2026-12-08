@@ -89,8 +89,8 @@ And the rows that were reconstructed, placed and then kept out by the clean rule
   biology you are after, `--allow-frameshifts` keeps those rows. If the reference is not a
   CDS, say so with `--non-coding`.
 - `FLAGGED_PREMATURE_STOPS`: more premature stops than `--max-internal-stops` (default 0).
-  Check `--genetic-code` first: the default is 11, and a yeast CTG-clade gene such as the
-  shipped *C. auris* ERG11 needs 12.
+  Check `--genetic-code` first if the organism reads a stop codon as an amino acid: the
+  default is 11, and TGA is Trp in code 4 and in the mitochondrial codes.
 
 `tile` adds its own tiers (partial coverage, low-coverage fragments, mixed HSPs), described in
 [`tiler.md`](tiler.md).
