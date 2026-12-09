@@ -48,7 +48,7 @@ src/
   term.rs        terminal detection and progress output
   io/
     input.rs     accession list and reference in
-    msa.rs       the alignment: collapsed, per-accession and flagged
+    msa.rs       the alignment: collapsed (or left uncollapsed by --no-merge), per-accession and flagged
     table.rs     the accession table
     output.rs    reconstructed FASTA, VCF, SNV table, bubbles, summary and crash journal out
   grid/

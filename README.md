@@ -11,13 +11,14 @@ one alignment on the reference's coordinates.
 Given a reference coding sequence and a search result naming the runs that carry it,
 disassembler recovers the gene's sequence in each run, places it on the reference, checks its
 reading frame and stop codons, and collapses the clean rows into distinct haplotypes with
-their counts. It is four tools:
+their counts. It is five tools:
 
 | tool | does | docs |
 |---|---|---|
 | `stratify` | chooses a cohort from a kmindex or LexicMap result | [`stratify.md`](docs/stratify.md) |
 | `walk` | walks Logan's unitig graphs into an alignment of coding haplotypes | [`walker.md`](docs/walker.md) |
 | `tile` | tiles LexicMap hits into an alignment of coding haplotypes | [`tiler.md`](docs/tiler.md) |
+| `merge` | merges the alignments of a cohort that was run in pieces | [`merge.md`](docs/merge.md) |
 | `sieve` | thins near-duplicate sequences | [`sieve.md`](docs/sieve.md) |
 
 `walk` and `tile` are two engines for the same job. They write the same alignment, in the same
@@ -54,7 +55,7 @@ tags, so it can be behind this branch: `disassembler --version` says what you ha
 describes 0.2.0. The 0.1.x command line was different (ten subcommands), and is documented at
 the `v0.1.1` tag.
 
-**Galaxy:** wrappers for the four tools are planned and not published yet. See
+**Galaxy:** wrappers for the five tools are planned and not published yet. See
 [`docs/galaxy.md`](docs/galaxy.md).
 
 **From source:**
@@ -100,6 +101,22 @@ disassembler tile --ref queries/query_hiv1_pol.fasta --input hiv1_pol_lexicmap.t
 disassembler sieve --input hiv1_pol.fasta -o hiv1_pol.sieved.fasta
 ```
 
+**A cohort in pieces.** A cohort too large for one run is cut into lists and walked as
+several jobs. Each job leaves its alignment uncollapsed with `--no-merge`, and one `merge`
+collapses them all, to the same alignment a single run over the whole cohort writes:
+
+```bash
+disassembler stratify --input kmindex_result.json -o cohort.txt
+split -l 500 -d -a 3 --additional-suffix=.txt cohort.txt part_
+for p in part_*.txt; do
+    disassembler walk --ref queries/markers/zika_ns5.fasta --input "$p" -o "${p%.txt}.fasta" --no-merge --allow-empty
+done
+disassembler merge --input part_*.fasta -o zika_ns5.fasta
+```
+
+`tile` takes `--no-merge` too, for a search that left several LexicMap tables. See
+[`docs/merge.md`](docs/merge.md).
+
 **To a tree.** The alignment is reference-length FASTA and rows are named by their first word,
 so a tree builder takes it as it is. With FastTree, for example (not installed by this
 package):
@@ -130,8 +147,8 @@ fine when they are strains of the same gene, as `panels/sarscov2_spike_11strains
 Each tool writes **one file by default, named by `-o`**, and a summary beside it. Everything
 else is written only when asked for, and takes its name from `-o` unless given a path.
 
-For `walk` and `tile` the default is the alignment: the reference row, then each distinct
-clean row with the number of accessions carrying it, most common first.
+For `walk`, `tile` and `merge` the default is the alignment: the reference row, then each
+distinct clean row with the number of accessions carrying it, most common first.
 
 ```text
 >REFERENCE_candida_auris_erg11 len=1575 count=7498 type=reference
@@ -153,6 +170,7 @@ On request (the same flags mean the same thing in both engines):
 | flag | writes |
 |---|---|
 | `--per-accession` | the alignment before collapsing: one row per clean accession |
+| `--no-merge` | not a file: it leaves `-o` itself uncollapsed, for `merge` to collapse with the alignments of other runs |
 | `--accession-table` | one line per accession, whatever became of it, and which haplotype it joined |
 | `--flagged` | the rows the clean rules kept out |
 | `tile --catalogue`, `tile --a2m` | each haplotype's changes against the reference; the alignment in A2M |
@@ -207,7 +225,7 @@ without parsing logs:
 A worked cohort, from VCFs to a site-by-accession matrix, is in
 [`docs/examples/vcf_example.md`](docs/examples/vcf_example.md).
 
-## Conventions the four tools share
+## Conventions the five tools share
 
 - **`--ref`, `--input`, `-o`.** The reference, the input and the one default output are spelled
   the same way everywhere. Every tool has `--help`, which ends with the exit statuses it can
@@ -240,6 +258,7 @@ How to use it:
   clean rules, multi-reference runs and offline caching, with every flag, output and exit
   code in [`docs/walker_reference.md`](docs/walker_reference.md)
 - [`docs/tiler.md`](docs/tiler.md): the tiler, its tiers and its outputs
+- [`docs/merge.md`](docs/merge.md): merging the alignments of a cohort that was run in pieces
 - [`docs/sieve.md`](docs/sieve.md): diversity thinning and how to choose its threshold
 - [`docs/examples/vcf_example.md`](docs/examples/vcf_example.md): intra-host SNVs on a Zika
   cohort, from VCF to the long table and DuckDB

@@ -64,7 +64,11 @@ Four things worth knowing before trusting a green run:
    clean and gap-free against their reference, apart from `SRR8209082`'s missing last base.
    The frame rule, the stop rule, indel notation and the collapse of several accessions into
    one row are covered by `walker/tests/cli.rs` and the shared cases in
-   `tests/fixtures/clean_rules.tsv`, not here.
+   `tests/fixtures/clean_rules.tsv`, not here. Neither is `--no-merge`: the gate never passes
+   it. What it writes, and that `disassembler merge` collapses it to the bytes a whole run
+   writes, is held by `walker/tests/cli.rs` and `tests/test_merge.py` through the fixtures in
+   `tests/fixtures/merge/`. `tests/test_merge.py` also reads this directory: each
+   `<tag>.accessions.fasta` must merge to its `<tag>.msa.fasta`.
 
 `alts.fasta` is empty for the two clonal isolates, and a **missing** fixture is itself an
 assertion. There is no VCF fixture for those two, which recover no SNVs, and no
@@ -167,6 +171,7 @@ that walker.
 | 2026-11-18 | the summaries moved to `"schema": 2` and gained `prune_min_abund`, `abundance_missing`, `no_links`, `mixed`, `two_allele_sites` and `min_site_vaf`; the primary headers gained `min_vaf=`. The majority correction, which had been discarded unless the aligner's row spanned the whole path, now runs under default flags, so `SRR8209082`'s route moved from 2,506 to 2,479 unitigs. Its `bubbles.json` went from 3,632 bubbles to none, under a depth-relative floor: every one of the 3,632 had its strongest allele at 66x or less against a 15,000x gene, a median of 11.9x. The file is now eight lines and committed rather than gated by a checksum |
 
 | 2026-12-03 | 0.2.0's outputs. The summaries moved to `"schema": 3` and hold nothing per accession; `msa.fasta`, `accessions.fasta` and `accessions.tsv` were added; `snvs.tsv` gained its `anchor` column. The reconstructed primaries, alternatives, bubbles and the VCF were not recaptured and still compare byte for byte, and no count that the old summaries held changed |
+| 2026-12-09 | the three summaries gained `"merge": true`, the last key of `settings`, with `--no-merge`. One line each, added by hand and confirmed by the gate; no other fixture changed |
 
 Each of those recaptures was verified to contain only its intended diff before the fixtures were
 replaced.

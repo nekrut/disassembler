@@ -5,7 +5,7 @@ binary, and each is its own Bioconda package:
 
 | package | built from | provides | depends on |
 |---|---|---|---|
-| `disassembler` | `src/disassembler/` (`noarch: python`) | the `disassembler` CLI: `stratify`, `walk`, `tile`, `sieve` | `logan-walker`, `kmer-diversity-sieve` and biopython |
+| `disassembler` | `src/disassembler/` (`noarch: python`) | the `disassembler` CLI: `stratify`, `walk`, `tile`, `merge`, `sieve` | `logan-walker`, `kmer-diversity-sieve` and biopython |
 | `logan-walker` | `walker/` | `logan-walker` | `graphaligner ==1.0.17b` |
 | `kmer-diversity-sieve` | [stevenweaver/kmer-diversity-sieve](https://github.com/stevenweaver/kmer-diversity-sieve) | `l1_pipeline_serial` | |
 
@@ -30,6 +30,7 @@ Which tool needs what:
 | `stratify` | nothing external |
 | `walk` | `logan-walker`, which runs GraphAligner |
 | `tile` | nothing external (biopython, for the genetic codes) |
+| `merge` | nothing external |
 | `sieve` | `l1_pipeline_serial` |
 
 ## Platforms
@@ -138,7 +139,7 @@ and its recipe floor together.
      the tools shell out to, and nothing else. For 0.2.0 that removes `mafft`, `fasttree` and
      `requests` from the 0.1.x recipe
    - the `test:` commands name subcommands that exist (`disassembler stratify --help`, and so
-     on for `walk`, `tile` and `sieve`); a 0.1.x subcommand now exits 2
+     on for `walk`, `tile`, `merge` and `sieve`); a 0.1.x subcommand now exits 2
    - the sieve package version the range resolves to is the tag the submodule pins
 5. Bump `main` to the next development version (`__version__ = "<next>.dev0"`, and the walker's
    `Cargo.toml` if it moved), so builds from `main` stop claiming the released version.

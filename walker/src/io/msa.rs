@@ -99,15 +99,28 @@ impl Collapsed {
             .abs(); // one haplotype sums to -0.0, which would be printed with its sign
         CleanStats {
             clean: self.n_clean,
-            unique_haplotypes: self.haps.len(),
+            unique_haplotypes: Some(self.haps.len()),
             wildtype: self.haps.iter().filter(|h| is_wt(h)).map(|h| h.count).sum(),
             with_indels: results
                 .iter()
                 .filter_map(clean_row)
                 .filter(|g| g.indels.iter().any(|e| !e.edge))
                 .count(),
-            entropy_bits: if self.n_clean == 0 { 0.0 } else { entropy_bits },
+            entropy_bits: Some(if self.n_clean == 0 { 0.0 } else { entropy_bits }),
         }
+    }
+}
+
+/// What `Collapsed::stats` reports that needs no collapse, for `--no-merge`.
+pub fn uncollapsed_stats(results: &[AccessionResult], grid: &GridRef) -> CleanStats {
+    let trusted = |g: &GridPlacement| g.indels.iter().any(|e| !e.edge);
+    let rows: Vec<&GridPlacement> = results.iter().filter_map(clean_row).collect();
+    CleanStats {
+        clean: rows.len(),
+        unique_haplotypes: None,
+        wildtype: rows.iter().filter(|g| !trusted(g) && g.row == grid.seq).count(),
+        with_indels: rows.iter().filter(|g| trusted(g)).count(),
+        entropy_bits: None,
     }
 }
 
@@ -240,7 +253,7 @@ mod tests {
     fn one_haplotype_has_zero_entropy_and_no_sign() {
         let g = grid();
         let results = vec![result(0, "SRRWT", REF, &g)];
-        let bits = collapse(&results).stats(&results, &g).entropy_bits;
+        let bits = collapse(&results).stats(&results, &g).entropy_bits.unwrap();
         assert_eq!(format!("{bits:.4}"), "0.0000");
     }
 
@@ -267,8 +280,12 @@ mod tests {
         assert_eq!(c.haps.iter().map(|h| (h.first, h.count)).collect::<Vec<_>>(), [(1, 2), (0, 1), (2, 1)]);
         assert_eq!(c.rank_of, [Some(2), Some(1), Some(3), None, Some(1), None, None]);
         let stats = c.stats(&results, &g);
-        assert_eq!((stats.clean, stats.unique_haplotypes, stats.wildtype, stats.with_indels), (4, 3, 2, 0));
-        assert!((stats.entropy_bits - 1.5).abs() < 1e-9, "{}", stats.entropy_bits);
+        assert_eq!((stats.clean, stats.unique_haplotypes, stats.wildtype, stats.with_indels), (4, Some(3), 2, 0));
+        assert!((stats.entropy_bits.unwrap() - 1.5).abs() < 1e-9, "{:?}", stats.entropy_bits);
+        // The same counts without a collapse, and nothing that needs one.
+        let bare = uncollapsed_stats(&results, &g);
+        assert_eq!((bare.clean, bare.wildtype, bare.with_indels), (4, 2, 0));
+        assert_eq!((bare.unique_haplotypes, bare.entropy_bits), (None, None));
 
         let dir = std::env::temp_dir().join(format!("logan-walker-msa-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -300,13 +317,51 @@ mod tests {
         assert_eq!(flagged[1].len(), 63);
     }
 
+    /// `freq=` is the one number both engines format. A count over 64 rows is a decimal tie
+    /// at five places, and Python's `{:.5f}`, which `disassembler merge` writes with, rounds
+    /// it half to even. A haplotype with trusted indels is counted among `with_indels`.
+    #[test]
+    fn a_frequency_that_ties_at_five_places_is_written_as_python_writes_it() {
+        let g = grid();
+        let (a, b) = (sub(10), sub(40));
+        let mut del = REF.to_vec();
+        del.drain(30..33);
+        let mut results: Vec<AccessionResult> =
+            (0..58).map(|i| result(i, &format!("SRRWT{i}"), REF, &g)).collect();
+        for (i, (name, seq)) in
+            [("A1", &a), ("A2", &a), ("A3", &a), ("B1", &b), ("D1", &del), ("D2", &del)].into_iter().enumerate()
+        {
+            results.push(result(58 + i, &format!("SRR{name}"), seq, &g));
+        }
+        let c = collapse(&results);
+        assert_eq!(c.n_clean, 64);
+        let stats = c.stats(&results, &g);
+        assert_eq!((stats.wildtype, stats.with_indels), (58, 2));
+        assert_eq!(uncollapsed_stats(&results, &g).with_indels, 2);
+        let path = std::env::temp_dir().join(format!("logan-walker-msa-freq-{}.fasta", std::process::id()));
+        write_msa(&Summary { total: 64, success: 64, results }, &c, &g, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let headers: Vec<&str> = text.lines().filter(|l| l.starts_with(">haplotype")).collect();
+        assert_eq!(
+            headers,
+            [
+                ">haplotype_00001 count=58 freq=0.90625 tag=WT",
+                ">haplotype_00002 count=3 freq=0.04688 tag=variant_rank_2",
+                ">haplotype_00003 count=2 freq=0.03125 tag=variant_rank_3 indels=31_33del",
+                ">haplotype_00004 count=1 freq=0.01562 tag=variant_rank_4",
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn nothing_clean_is_the_reference_row_alone() {
         let g = grid();
         let results = vec![AccessionResult::empty(0, "SRR1".into(), Outcome::NoPath, None)];
         let c = collapse(&results);
         assert_eq!((c.n_clean, c.haps.len()), (0, 0));
-        assert_eq!(c.stats(&results, &g).entropy_bits, 0.0);
+        assert_eq!(c.stats(&results, &g).entropy_bits, Some(0.0));
+        assert_eq!(uncollapsed_stats(&results, &g).clean, 0);
         let path = std::env::temp_dir().join(format!("logan-walker-msa-empty-{}.fasta", std::process::id()));
         write_msa(&Summary { total: 1, success: 0, results }, &c, &g, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

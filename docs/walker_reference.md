@@ -38,6 +38,7 @@ reference nor `-o`). A flag that takes a value accepts `--flag VALUE` and `--fla
 | `-o, --output <FILE>` | | the alignment: the reference row, then each distinct clean row with the number of accessions carrying it. It must name a file, not a directory |
 | `--no-summary` | off | do not write `<-o stem>.summary.json` |
 | `--allow-empty` | off | exit 0 when the alignment is empty. Errors are never forgiven (see [Exit status](#exit-status)) |
+| `--no-merge` | off | leave the alignment uncollapsed: `-o` holds the reference row, then one row per clean accession, for `disassembler merge` to collapse with the alignments of other runs (see [`merge.md`](merge.md)). Not with `--fetch-only` |
 | `--per-accession [<FILE>]` | `<-o stem>.accessions.fasta` | the alignment before collapsing: one row per clean accession |
 | `--accession-table [<FILE>]` | `<-o stem>.accessions.tsv` | one line per accession, whatever became of it |
 | `--flagged [<FILE>]` | `<-o stem>.flagged.fasta` | the rows the clean rules kept out of the alignment |
@@ -136,7 +137,7 @@ Every name below is for `-o <stem>.fasta`.
 
 | file | when | contents |
 |---|---|---|
-| `<stem>.fasta` | always | the alignment: the reference row, then each distinct clean row with its count, most common first |
+| `<stem>.fasta` | always | the alignment: the reference row, then each distinct clean row with its count, most common first. Under `--no-merge`, the rows of `<stem>.accessions.fasta` instead |
 | `<stem>.summary.json` | unless `--no-summary` | the run's provenance, settings, totals, discards and cohort statistics. Nothing per accession |
 | `<stem>.accessions.fasta` | `--per-accession` | the reference row, then one row per clean accession, in input order |
 | `<stem>.accessions.tsv` | `--accession-table` | one row per accession in input order, including the ones that produced nothing, with the reason |
@@ -188,6 +189,12 @@ The reference row's `count=` is the number of clean accessions. A haplotype iden
 reference is `tag=WT`, and one with trusted indels adds ` indels=<notation>,...`. An alignment
 in which nothing is clean still holds the reference row.
 
+`--no-merge` skips the collapse. `-o` is then byte for byte what `--per-accession` writes: a
+reference row with no `count=`, then one `>ACC cov=.. pid=.. status=CLEAN_FULL_LENGTH` row
+per clean accession in input order. The same accessions are in it, so the exit status and
+`run.n_ok` do not change. It is the form `disassembler merge` collapses, alone or with the
+alignments of other runs.
+
 ### The accession table
 
 One row per accession, in input order, tab-separated, with a header. A list is
@@ -198,7 +205,7 @@ comma-separated and reads `None` when empty; a cell that does not apply is empty
 | `accession` | the accession |
 | `outcome` | how the walk ended: `success`, `unplaced` or one of the negatives and `error` under [Exit status](#exit-status) |
 | `status` | the clean verdict of a placed row: `CLEAN_FULL_LENGTH`, `FLAGGED_FRAMESHIFT` or `FLAGGED_PREMATURE_STOPS` |
-| `haplotype_id` | the alignment row a clean accession joined |
+| `haplotype_id` | the alignment row a clean accession joined. Empty under `--no-merge`, where no row is numbered; `disassembler merge --accession-table` gives the final one |
 | `anchor` | the reference the primary was reconstructed against |
 | `length` | the primary's length |
 | `cov` | walked length over reference length |
@@ -274,7 +281,8 @@ the walker.
   and one digest of the Logan objects read (see
   [Input provenance](walker.md#input-provenance)).
 - `settings` records the clean rules and the alignment as well as the walk: the genetic code,
-  whether the reference was read as a CDS, `align` (`nt` or `aa`) and the scores.
+  whether the reference was read as a CDS, `align` (`nt` or `aa`) and the scores, and
+  `merge`, which is `false` when `--no-merge` left the alignment uncollapsed.
 - `run.outputs` lists which files this run wrote. `run.n_ok` counts accessions in the
   alignment; `cohort.reconstructed` counts reconstructions, which is what 0.1.x called
   success.
@@ -284,7 +292,9 @@ the walker.
   `discards.minority_sites` why a fork on the published route still carries the rarer allele.
 - `cohort` carries the clean count, the distinct haplotypes, the wild-type count and fraction,
   the entropy, coverage and identity quantiles, and the counts of provisional, mixed and
-  bias-uncorrected accessions.
+  bias-uncorrected accessions. Under `--no-merge` the two numbers only a collapse knows,
+  `clean_unique_haplotypes` and `shannon_entropy_bits`, are `null`; the summary
+  `disassembler merge` writes has them for the whole cohort.
 
 ### bubbles.json
 
@@ -381,7 +391,7 @@ The run's success is counted in rows of the alignment, because that is its outpu
 in which every primary was reconstructed and every one was flagged exits 1 without
 `--allow-empty`, with the reasons in `--flagged` and the accession table.
 
-`2` means the same thing in all four `disassembler` tools: those arguments were not
+`2` means the same thing in all five `disassembler` tools: those arguments were not
 understood, or they ask for something the inputs cannot give (a `--grid-ref` that is not one
 of the references, say). It never names an outcome of the walk. The message is printed under
 the usage line. Through 0.1.x the walker returned 1 here.

@@ -19,6 +19,7 @@ from typing import Sequence
 
 from disassembler import helptext
 from disassembler.cmd import (
+    merge,
     tiler,
     sieve,
     stratify,
@@ -26,7 +27,7 @@ from disassembler.cmd import (
 )
 
 # Order controls `--help` presentation.
-_TOOLS = [stratify, walker, tiler, sieve]
+_TOOLS = [stratify, walker, tiler, merge, sieve]
 
 # Subcommand names from 0.1.x, mapped to what they are called now. See `main`.
 _RENAMED = {"walker": "walk", "lexicmap": "tile"}

@@ -78,6 +78,8 @@ OUTPUT:
                                   summary is written beside it as <-o stem>.summary.json
         --no-summary              Do not write the summary
         --allow-empty             Exit 0 when the alignment is empty. Errors are never forgiven
+        --no-merge                Leave the alignment uncollapsed: -o holds the reference row,
+                                  then one row per clean accession, for disassembler merge
 
   Each of the following is written only when asked for. Give the flag alone to write to the
   name shown, derived from -o by replacing its final extension, or give it a path
@@ -265,6 +267,8 @@ struct Args {
     out: Option<PathBuf>,
     /// `--no-summary`: write no summary.
     no_summary: bool,
+    /// `--no-merge`: `-o` holds the clean rows uncollapsed, for `disassembler merge`.
+    no_merge: bool,
     per_accession: Want,
     accession_table: Want,
     flagged: Want,
@@ -564,6 +568,7 @@ fn parse_args(argv: &[String]) -> error::Result<Args> {
         query: Vec::new(),
         out: None,
         no_summary: false,
+        no_merge: false,
         per_accession: Want::No,
         accession_table: Want::No,
         flagged: Want::No,
@@ -589,6 +594,10 @@ fn parse_args(argv: &[String]) -> error::Result<Args> {
             "--no-summary" => {
                 c.switch()?;
                 args.no_summary = true;
+            }
+            "--no-merge" => {
+                c.switch()?;
+                args.no_merge = true;
             }
             "--per-accession" => args.per_accession = Want::from(c.optional()),
             "--accession-table" => args.accession_table = Want::from(c.optional()),
@@ -947,6 +956,9 @@ fn fetch_outputs(args: &Args) -> error::Result<(PathBuf, Option<PathBuf>)> {
     }
     if args.vcf_dir.is_some() {
         return usage("--vcf-dir has nothing to write under --fetch-only");
+    }
+    if args.no_merge {
+        return usage("--no-merge has no alignment to leave uncollapsed under --fetch-only");
     }
     if args.no_summary && args.out.is_some() {
         return usage(
@@ -1308,7 +1320,8 @@ fn real_main(mut args: Args) -> error::Result<()> {
             cfg: &args.cfg,
             queries: &[],
             grid: None,
-            clean: io::output::CleanStats::default(),
+            clean: io::output::CleanStats::empty(),
+            merge: true,
             outputs: if table_path.is_some() { vec!["accession_table"] } else { Vec::new() },
             started,
             wall_seconds: run_clock.elapsed().as_secs_f64(),
@@ -1427,8 +1440,10 @@ fn real_main(mut args: Args) -> error::Result<()> {
     //
     // Every writer is attempted and the summary is always written; the first error is
     // returned at the end. The verdict is reached first, so the summary can state it.
-    let collapsed = io::msa::collapse(&summary.results);
-    let verdict = check_run(&summary.results, collapsed.n_clean, args.allow_empty);
+    // Under --no-merge nothing is collapsed: -o is the rows themselves.
+    let collapsed = (!args.no_merge).then(|| io::msa::collapse(&summary.results));
+    let n_clean = summary.results.iter().filter_map(io::msa::clean_row).count();
+    let verdict = check_run(&summary.results, n_clean, args.allow_empty);
     let mut first_err: Option<error::Error> = None;
     {
         let mut keep = |r: error::Result<()>, path: &std::path::Path| {
@@ -1437,12 +1452,15 @@ fn real_main(mut args: Args) -> error::Result<()> {
                 first_err.get_or_insert(e);
             }
         };
-        keep(io::msa::write_msa(&summary, &collapsed, &grid, &outputs.msa), &outputs.msa);
+        match &collapsed {
+            Some(c) => keep(io::msa::write_msa(&summary, c, &grid, &outputs.msa), &outputs.msa),
+            None => keep(io::msa::write_per_accession(&summary, &grid, &outputs.msa), &outputs.msa),
+        }
         if let Some(p) = &outputs.per_accession {
             keep(io::msa::write_per_accession(&summary, &grid, p), p);
         }
         if let Some(p) = &outputs.accession_table {
-            keep(io::table::write_accession_table(&summary, Some(&collapsed), Some(&grid), p), p);
+            keep(io::table::write_accession_table(&summary, collapsed.as_ref(), Some(&grid), p), p);
         }
         if let Some(p) = &outputs.flagged {
             keep(io::msa::write_flagged(&summary, p), p);
@@ -1486,12 +1504,16 @@ fn real_main(mut args: Args) -> error::Result<()> {
             cfg: &args.cfg,
             queries: &queries,
             grid: Some(&grid),
-            clean: collapsed.stats(&summary.results, &grid),
+            clean: match &collapsed {
+                Some(c) => c.stats(&summary.results, &grid),
+                None => io::msa::uncollapsed_stats(&summary.results, &grid),
+            },
+            merge: !args.no_merge,
             outputs: outputs.written(),
             started,
             wall_seconds: run_clock.elapsed().as_secs_f64(),
             n_requested,
-            n_ok: collapsed.n_clean,
+            n_ok: n_clean,
             exit_code: verdict.as_ref().err().map_or(0, |e| e.exit_code()),
         };
         match &outputs.summary {
@@ -1514,14 +1536,17 @@ fn real_main(mut args: Args) -> error::Result<()> {
         .iter()
         .filter(|r| r.outcome == types::Outcome::Success && r.grid.is_some())
         .count()
-        - collapsed.n_clean;
+        - n_clean;
+    let held = match &collapsed {
+        Some(c) => format!("as {} haplotype(s)", c.haps.len()),
+        None => "uncollapsed (--no-merge)".to_string(),
+    };
     crate::outln!(
-        "[logan-walker] {}/{} accessions reconstructed; {} in the alignment as {} haplotype(s), \
+        "[logan-walker] {}/{} accessions reconstructed; {} in the alignment {held}, \
          {} flagged, {} unplaced",
         summary.results.iter().filter(|r| r.haplotype.is_some()).count(),
         summary.total,
-        collapsed.n_clean,
-        collapsed.haps.len(),
+        n_clean,
         flagged,
         summary.results.iter().filter(|r| r.outcome == types::Outcome::Unplaced).count(),
     );
@@ -1659,6 +1684,8 @@ mod flag_tests {
         // `=` works for an ordinary value too, and a switch refuses one.
         assert_eq!(args(&["--min-cov=0.5"]).unwrap().cfg.min_cov, 0.5);
         assert!(args(&["--offline=yes"]).is_err());
+        assert!(!args(&[]).unwrap().no_merge && args(&["--no-merge"]).unwrap().no_merge);
+        assert!(args(&["--no-merge=yes"]).is_err());
         // The old and new spellings of the two inputs.
         for spelling in ["--input", "-i", "-l", "--accession-list"] {
             let a = parse_args(&[spelling.to_string(), "l.txt".to_string()]).unwrap();

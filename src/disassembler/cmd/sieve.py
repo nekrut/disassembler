@@ -31,6 +31,7 @@ from disassembler import __version__
 from disassembler import helptext
 from disassembler import outputs
 from disassembler import summary as summary_io
+from disassembler.alignment import is_reference_row, is_wildtype_row
 from disassembler.outputs import EX_FAIL, EX_OK, EX_TOOL_NOT_FOUND
 from disassembler.resolve import (not_found_message, resolve_sieve, sieve_version,
                                   sieve_version_error)
@@ -40,9 +41,6 @@ from disassembler.validators import fraction, non_negative_int, positive_int
 DEFAULT_THRESHOLD = 0.005
 DEFAULT_SKETCH = 256
 
-# The reference row of an alignment written by `tile` or `walk`.
-_REFERENCE_ROW = re.compile(r">REFERENCE_\S+\s(.*\s)?type=reference(\s|$)")
-
 _COUNTERS = {
     "seen": r"seen \(input genomes\)",
     "duplicates": r"DUPLICATE \(exact\)",
@@ -51,18 +49,6 @@ _COUNTERS = {
     "admitted": r"admitted",
     "promoted": r"PROMOTED to L2",
 }
-
-
-def is_reference_row(header: str) -> bool:
-    return bool(_REFERENCE_ROW.match(header))
-
-
-# The wild-type row of the same alignments: the haplotype identical to the reference.
-_WILDTYPE_ROW = re.compile(r">haplotype_\d+\s(.*\s)?tag=WT(\s|$)")
-
-
-def is_wildtype_row(header: str) -> bool:
-    return bool(_WILDTYPE_ROW.match(header))
 
 
 # As the binary reads it: the field after the header's first `|`, when it opens with a date.

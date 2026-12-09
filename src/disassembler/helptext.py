@@ -1,4 +1,4 @@
-"""The help, usage and error layout shared by the four tools.
+"""The help, usage and error layout shared by the five tools.
 
 `walk` prints its help from the walker binary (`USAGE` in walker/src/main.rs), which follows
 the same layout; tests/test_help.py holds the two together.
@@ -20,6 +20,7 @@ SYNOPSIS = {
     "stratify": "--input <FILE> -o <FILE> [OPTIONS]",
     "walk": "--ref <FASTA> (--input <FILE> | -a <ACC>) -o <FILE> [OPTIONS]",
     "tile": "--ref <FASTA> (--input <FILE> | -d <ID>) -o <FILE> [OPTIONS]",
+    "merge": "--input <FILE>... -o <FILE> [OPTIONS]",
     "sieve": "--input <FILE> -o <FILE> [OPTIONS]",
 }
 
@@ -38,6 +39,7 @@ TOOL_EXITS = {
     "stratify": ("0", "1", "2"),
     "walk": ("0", "1", "2", "3", "4", "127"),
     "tile": ("0", "1", "2", "75"),
+    "merge": ("0", "1", "2"),
     "sieve": ("0", "1", "2", "127", "128+N"),
 }
 
@@ -64,6 +66,8 @@ SHARED = {
     "--allow-frameshifts": "Keep a row whose reading frame stays shifted for 30 bases or "
                            "more, instead of flagging it",
     "--allow-empty": "Exit 0 when the alignment is empty. Errors are never forgiven",
+    "--no-merge": "Leave the alignment uncollapsed: -o holds the reference row, then one row "
+                  "per clean accession, for disassembler merge",
     "--no-summary": "Do not write the summary",
 }
 

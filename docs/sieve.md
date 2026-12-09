@@ -62,8 +62,9 @@ PROMOTED to L2       : 256  (90.4594% of input, 90.4594% of admitted)
 
 ## On an alignment from `tile` or `walk`
 
-The alignment those tools write is a reference row followed by one row per distinct haplotype,
-most common first. The sieve treats it as what it is:
+The alignment those tools write, and the one `merge` writes from several of their runs, is a
+reference row followed by one row per distinct haplotype, most common first. The sieve treats
+it as what it is:
 
 - **The reference row is passed through, not sieved.** A first record of the form
   `>REFERENCE_<id> ... type=reference` is withheld from the binary and written first in the
@@ -88,6 +89,12 @@ most common first. The sieve treats it as what it is:
 
 The sieve reads the rows as they are, gaps included. Sequences come out upper-cased, one line
 per record.
+
+**A cohort run in pieces is merged first and sieved once.** Thinning each piece and merging
+the results is not the same thing: a thinned alignment has lost rows without their counts, so
+[`disassembler merge`](merge.md) refuses it. An alignment left uncollapsed by `--no-merge`
+has one row per accession and no `tag=WT` row, so it is also the wrong thing to sieve: merge
+it, then sieve the result.
 
 ## Before the sieve runs
 

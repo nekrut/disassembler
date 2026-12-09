@@ -8,15 +8,13 @@ from the content, never from the file name, and anything else is refused.
 from __future__ import annotations
 
 import collections
-import contextlib
 import itertools
 import json
 import re
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from disassembler.textio import open_text, text_stream
+from disassembler.textio import open_input, open_text
 
 ACCESSION_LIST = "accession_list"
 ACCESSION_TABLE = "accession_table"
@@ -68,17 +66,7 @@ def describe(c: Cohort) -> str:
     return f"input: {what} ({src}){extra}, {len(c.accessions):,} accessions"
 
 
-@contextlib.contextmanager
-def _open(path):
-    if str(path) == "-":
-        fh = text_stream(sys.stdin.buffer, "standard input")
-        try:
-            yield fh
-        finally:
-            fh.detach()
-    else:
-        with open_text(path) as fh:
-            yield fh
+_open = open_input
 
 
 def _expand(paths) -> list:

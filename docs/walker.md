@@ -252,6 +252,17 @@ input order:
 >SRR8209082 cov=0.9996 pid=97.52 status=CLEAN_FULL_LENGTH
 ```
 
+**`--no-merge`** turns the collapse off, for a cohort that is walked as several jobs. The
+collapse is per run, so the default outputs of ten jobs are ten alignments with their own
+counts and their own `haplotype_00001`, and they cannot be concatenated. With `--no-merge`,
+`-o` holds the uncollapsed rows above instead, and one
+[`disassembler merge`](merge.md) over the jobs' alignments collapses them together: from
+contiguous pieces of the cohort, given in order, to the bytes a single run over the whole
+cohort writes. Nothing else about the run changes. The same accessions are in `-o`, so the
+exit status is the same; the accession table's `haplotype_id` is empty, and the summary's
+`clean_unique_haplotypes` and `shannon_entropy_bits` are `null`, since no haplotype was
+numbered or counted here. The recipe is in [`merge.md`](merge.md#a-cohort-in-pieces).
+
 `cov` and `pid` here are measured on the grid (the accession table's `grid_cov` and
 `grid_pident`). The alignment holds primaries only. The intra-host alternatives are
 deliberately kept out: each would enter as an independent taxon and inflate apparent

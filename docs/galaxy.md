@@ -4,7 +4,7 @@
 Wrappers for 0.1.0 were proposed in
 [galaxyproject/tools-iuc#8800](https://github.com/galaxyproject/tools-iuc/pull/8800), which is
 closed: it wrapped six subcommands, three of which no longer exist. The suite for 0.2.0 is
-being rewritten around the four tools below. This page describes the plan and the things about
+being rewritten around the five tools below. This page describes the plan and the things about
 the tools that a wrapper, or anyone running them inside a job, has to account for.
 
 Until the tools exist, the command line is the way to run disassembler on data that is in
@@ -15,7 +15,7 @@ Galaxy: `disassembler tile -d <dataset id>` reads a LexicMap table straight from
 ## The planned tools
 
 One Galaxy tool per subcommand, each a thin wrapper around the same command a terminal user
-runs, so the two stay in sync. All four install the one `disassembler` Bioconda package (see
+runs, so the two stay in sync. All five install the one `disassembler` Bioconda package (see
 [`packaging.md`](packaging.md)).
 
 | tool | wraps | input | default output |
@@ -23,6 +23,7 @@ runs, so the two stay in sync. All four install the one `disassembler` Bioconda 
 | `disassembler_stratify` | `stratify` | a kmindex JSON (one dataset or a collection of shards), a LexicMap table, or a table with an `accession` column | an accession list |
 | `disassembler_walker` | `walk` | a discovery result or an accession list, plus the reference CDS | the alignment |
 | `disassembler_tiler` | `tile` | a LexicMap table with all columns, plus the reference CDS | the alignment |
+| `disassembler_merge` | `merge` | a collection of alignments from scattered `walk` or `tile` jobs | the alignment, collapsed over all of them |
 | `disassembler_sieve` | `sieve` | an alignment from either engine, or any FASTA | the thinned FASTA |
 
 Each tool has that one output by default, and an "Optional outputs" section for the rest: the
@@ -44,6 +45,10 @@ Two workflows are planned, one per route, each with `stratify` and `sieve` as op
 kmindex route:   kmindex_query -> [stratify] -> walk -> [sieve] -> tree
 LexicMap route:  LexicMap search -> [stratify] -> tile -> [sieve] -> tree
 ```
+
+`merge` enters when a route is scattered: `walk` is mapped over the pieces of a list with
+`--no-merge`, and the collection of alignments it leaves goes through `merge` before `sieve`
+(see [Scatter](#scatter)).
 
 More on them, and the questions still open, in
 [`notes/galaxy_plan.md`](notes/galaxy_plan.md).
@@ -87,12 +92,30 @@ pieces. How the list is split decides the strategy:
    the discovery result can be wired into `walk` directly.
 
 Every job places its rows on the same reference, so rows from different jobs are on the same
-coordinates and can be put in one file. What cannot be concatenated as it is, is the default
-output: each job collapses its own rows, so the same haplotype appears once per job that saw
-it, with that job's count and that job's `haplotype_00001` numbering, and each file opens with
-its own reference row. For a scattered run, collect `--per-accession` (one row per clean
-accession, no counts), keep one reference row, and concatenate; the accession tables and SNV
-tables concatenate the same way, minus the repeated headers (a table's `haplotype_id` names a
-row of its own job's alignment). Nothing in the suite re-collapses the result into haplotypes
-with counts across jobs yet. With one accession per job, either set
-`--allow-empty` or filter failed datasets before collecting.
+coordinates. What cannot be concatenated is the default output: each job collapses its own
+rows, so the same haplotype appears once per job that saw it, with that job's count and that
+job's `haplotype_00001` numbering. So a scattered job runs with `--no-merge`, which leaves its
+alignment uncollapsed, and the collection of alignments goes to `merge`, which collapses them
+as one cohort (see [`merge.md`](merge.md)):
+
+```text
+stratify -> Split file -> walk --no-merge --allow-empty (mapped) -> merge -> [sieve] -> tree
+```
+
+- **`--allow-empty` on the mapped step.** A piece in which no accession is clean then succeeds
+  with an alignment holding the reference row alone, which `merge` reads as zero rows. Without
+  it one empty piece fails its job and leaves a hole in the collection. It forgives an empty
+  alignment only: a job in which an accession errored still fails, and those are filtered out
+  or rerun before merging.
+- **Collection order is cohort order.** `merge` breaks ties between haplotypes of equal count
+  by which it met first, reading its inputs in order. When the pieces are contiguous and the
+  collection is in the list's order (Split file set to keep the order of the lines, not to
+  alternate or randomise them), the merged alignment is byte for byte the one a single job
+  over the whole list would write. Any other order changes only the order of tied haplotypes,
+  never a count.
+- **The accession table of the cohort** is `merge`'s optional output: the job and the
+  haplotype of every accession in the alignment. The jobs' own accession tables and SNV
+  tables concatenate, minus the repeated headers; under `--no-merge` their `haplotype_id`
+  column is empty, and `merge`'s table fills it in, joined on `accession`.
+- **`merge` does not check that the jobs agree.** A mapped step runs every job with the same
+  parameters, which is what makes their rows comparable.

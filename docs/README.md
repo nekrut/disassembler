@@ -2,7 +2,7 @@
 
 `disassembler` reconstructs one gene's coding sequence from public sequencing data, either by
 walking Logan's unitig graphs or by tiling a LexicMap search, and writes the result as one
-alignment on the reference's coordinates. These pages document what each of its four tools
+alignment on the reference's coordinates. These pages document what each of its five tools
 does, what it writes, and the measurements the defaults rest on. The project overview is in
 the [top-level README](../README.md).
 
@@ -14,6 +14,7 @@ the [top-level README](../README.md).
 | look up a `walk` flag, output file or exit code | [`walker_reference.md`](walker_reference.md) |
 | reconstruct it from a LexicMap search instead | [`tiler.md`](tiler.md) |
 | choose which accessions of a search result to run | [`stratify.md`](stratify.md) |
+| run a cohort as several jobs and combine their alignments | [`merge.md`](merge.md) |
 | thin an alignment of near-duplicates | [`sieve.md`](sieve.md) |
 | parse any tool's summary programmatically | [`summaries.md`](summaries.md) |
 | work out why a run failed, or what replaced a 0.1.x command | [`troubleshooting.md`](troubleshooting.md) |
@@ -31,9 +32,11 @@ A first pass through the suite reads naturally as the top-level README, then `wa
 - [`walker_reference.md`](walker_reference.md): every flag, every output file, the accession
   table's columns, the exit statuses, and the memory and disk model.
 - [`tiler.md`](tiler.md): `tile`, the LexicMap route, and its six tiers.
+- [`merge.md`](merge.md): `merge`, which collapses the alignments of several `walk` or `tile`
+  runs into one, and `--no-merge`, which leaves a run's alignment for it.
 - [`sieve.md`](sieve.md): `sieve`, diversity thinning, and how to choose its threshold.
 - [`summaries.md`](summaries.md): the summary JSON every tool writes, its schema versioning,
-  and the exit codes the four tools share.
+  and the exit codes the five tools share.
 
 ## Operations
 

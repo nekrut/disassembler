@@ -22,7 +22,9 @@ disassembler stratify --input hits.lexicmap.tsv -o subset.txt --bin 80:100:500 -
 You do not need `stratify` to feed `walk`. `disassembler walk --input` recognises the same
 inputs and walks every accession, highest score first (see [`walker.md`](walker.md#running-it)).
 `stratify` is for when you want fewer of them, one record of a multi-record search, or a plain
-list that a scheduler or a Galaxy workflow can split across jobs.
+list that a scheduler or a Galaxy workflow can split across jobs. A cohort walked as several
+jobs is cut from that list, each job run with `--no-merge`, and collapsed once at the end by
+`disassembler merge` (see [`merge.md`](merge.md#a-cohort-in-pieces)).
 
 ## Input
 
@@ -145,7 +147,8 @@ A popular gene can return millions of candidates: a SARS-CoV-2 spike search retu
 5.1 million accessions. Walking all of them is not practical, so stratify (or otherwise subset)
 the list, and walk the subset. The summary stays a couple of kilobytes at that size, because it
 holds counts and no accessions. On Galaxy the walker is scattered over the list in shards; see
-[`galaxy.md`](galaxy.md#scatter).
+[`galaxy.md`](galaxy.md#scatter). On a cluster, [`merge.md`](merge.md#a-cohort-in-pieces) has
+the same recipe as shell commands.
 
 ## Coming from 0.1.x
 

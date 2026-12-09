@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The four tools print one help layout, one usage-error format and one exit-status wording.
+"""The five tools print one help layout, one usage-error format and one exit-status wording.
 
-`stratify`, `tile` and `sieve` print theirs through `disassembler.helptext`; `walk` prints the
-walker binary's, which is held to the same layout here when the binary is built.
+`stratify`, `tile`, `merge` and `sieve` print theirs through `disassembler.helptext`; `walk`
+prints the walker binary's, which is held to the same layout here when the binary is built.
 """
 import contextlib
 import io
@@ -18,7 +18,7 @@ from disassembler.cmd import walker as walk
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_WALKER = REPO_ROOT / "walker" / "target" / "release" / "logan-walker"
-PYTHON_TOOLS = ("stratify", "tile", "sieve")
+PYTHON_TOOLS = ("stratify", "tile", "merge", "sieve")
 
 ENTRY = re.compile(r"^ {4}(-\w, --| {4}--)")
 PAD = " " * helptext.COLUMN
@@ -142,6 +142,19 @@ class TestSieveHelp(TestStratifyHelp):
     tool = "sieve"
 
 
+class TestMergeHelp(TestStratifyHelp):
+    tool = "merge"
+
+    def test_its_alignment_is_described_as_the_engines_describe_theirs(self):
+        ours = by_flag(self.text)
+        theirs = by_flag(main(["tile", "--help"])[1])
+        for flag in ("--output", "--no-summary", "--allow-empty"):
+            with self.subTest(flag=flag):
+                self.assertEqual(ours[flag], theirs[flag])
+        # And the flag that leaves a run for it names it.
+        self.assertTrue(theirs["--no-merge"].endswith("for disassembler merge"))
+
+
 class TestWalkHelp(Layout, unittest.TestCase):
     tool = "walk"
 
@@ -156,9 +169,9 @@ class TestWalkHelp(Layout, unittest.TestCase):
             with self.subTest(flag=flag):
                 self.assertTrue(ours[flag].startswith(lead), ours[flag])
                 self.assertTrue(theirs[flag].startswith(lead), theirs[flag])
-        for flag in ("--output", "--no-summary", "--allow-empty", "--per-accession", "--flagged",
-                     "--genetic-code", "--non-coding", "--max-internal-stops",
-                     "--allow-frameshifts"):
+        for flag in ("--output", "--no-summary", "--allow-empty", "--no-merge",
+                     "--per-accession", "--flagged", "--genetic-code", "--non-coding",
+                     "--max-internal-stops", "--allow-frameshifts"):
             with self.subTest(flag=flag):
                 self.assertEqual(ours[flag], theirs[flag])
 
@@ -202,13 +215,13 @@ class TestWalkHelp(Layout, unittest.TestCase):
 
 
 class TestTopLevel(unittest.TestCase):
-    def test_help_lists_the_four_commands(self):
+    def test_help_lists_the_five_commands(self):
         rc, out, _ = main(["--help"])
         self.assertEqual(rc, 0)
         self.assertTrue(out.startswith("disassembler\n\n"))
         self.assertIn("\nUSAGE:\n    disassembler <COMMAND> [OPTIONS]\n", out)
         listed = [ln.split()[0] for ln in out.split("COMMANDS:\n")[1].split("\n\n")[0].splitlines()]
-        self.assertEqual(listed, ["stratify", "walk", "tile", "sieve"])
+        self.assertEqual(listed, ["stratify", "walk", "tile", "merge", "sieve"])
         for line in out.splitlines():
             self.assertLessEqual(len(line), helptext.WIDTH)
 
@@ -229,7 +242,7 @@ class TestTopLevel(unittest.TestCase):
 class TestUsageErrors(unittest.TestCase):
     def test_a_bare_command_prints_usage_and_what_is_missing(self):
         want = {"stratify": "-i/--input, -o/--output", "tile": "-r/--ref, -o/--output",
-                "sieve": "-i/--input, -o/--output"}
+                "merge": "-i/--input, -o/--output", "sieve": "-i/--input, -o/--output"}
         for tool in PYTHON_TOOLS:
             with self.subTest(tool=tool):
                 rc, out, err = main([tool])

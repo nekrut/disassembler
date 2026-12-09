@@ -1,6 +1,6 @@
 # Summary outputs: one contract for every tool
 
-Every tool in the suite (`stratify`, `walk`, `tile`, `sieve`) writes a summary beside its
+Every tool in the suite (`stratify`, `walk`, `tile`, `merge`, `sieve`) writes a summary beside its
 primary output. This document is the contract those summaries share.
 
 It is normative. A new tool implements this; it does not invent a shape. The Python tools
@@ -61,7 +61,7 @@ written about 23 MB of JSON that nobody reads as JSON.
   "schema": 3,
 
   "tool": {
-    "name": "walk",                    // stratify | walk | tile | sieve
+    "name": "walk",                    // stratify | walk | tile | merge | sieve
     "version": "0.2.0",
     "disassembler": "0.2.0",          // null when the binary is run on its own
     "external": [                      // every external program whose version changes results
@@ -105,7 +105,7 @@ written about 23 MB of JSON that nobody reads as JSON.
 ### `tool`
 
 What produced this file. `name` is the tool as the suite names it, one of `stratify`, `walk`,
-`tile` and `sieve`, and is what says which per-tool contents to expect. The walker writes
+`tile`, `merge` and `sieve`, and is what says which per-tool contents to expect. The walker writes
 `walk` whether it was started by `disassembler walk` or run directly as `logan-walker`.
 `external` carries any program whose version changes the result:
 GraphAligner for the walker, `kmer-diversity-sieve` for `sieve`. The resolved path is recorded
@@ -168,7 +168,7 @@ A tool that could not do its job at all reports `failed` and still writes `tool`
 running: an accession that errored is counted in `discards.accessions.error`, and its message
 is in the accession table's `detail` column and on stderr.
 
-`exit_code` is what the process returned, from one table shared by all four tools:
+`exit_code` is what the process returned, from one table shared by all five tools:
 
 | code | meaning |
 |---|---|
@@ -188,8 +188,9 @@ printed under the tool's usage line; every other failure is one line,
 `--allow-empty` means one thing everywhere: an empty primary output exits 0 instead of 1. It
 never forgives an error, and it does not change `status`, so a run whose alignment holds the
 reference row alone reports `"status": "failed"` beside `"exit_code": 0` under that flag. For
-`walk` and `tile` the primary output is the collapsed alignment, so a run in which every
-accession was flagged is an empty one.
+`walk`, `tile` and `merge` the primary output is the alignment, so a run in which every
+accession was flagged is an empty one. `--no-merge` leaves the same rows uncollapsed, so it
+does not change which runs are empty.
 
 ### `discards`
 
@@ -204,6 +205,13 @@ Everything in it is bounded by a constant. Where a tool shows examples (the tile
 frequent haplotypes, each with up to ten sample accessions), the number shown is fixed and
 does not grow with the run.
 
+A statistic the run did not compute is `null`, with its key kept, so the shape of a tool's
+summary does not depend on its flags. `walk --no-merge` and `tile --no-merge` collapse
+nothing, so the figures that need a collapse are `null` there (`clean_unique_haplotypes` and
+`shannon_entropy_bits` in both, and in `tile` also `top_haplotypes` and the
+coverage-independent fields), and `settings.merge` is `false`. The summary of the `merge` that
+collapses those runs carries them for the whole cohort.
+
 ## What is a separate file
 
 Anything that scales with the run is a file of its own. Each tool has one default output, named
@@ -213,8 +221,9 @@ derived from `-o`; see [File naming](#file-naming).
 | tool | default (`-o`) | on request |
 |---|---|---|
 | `stratify` | the accession list | `--filtered-table`: the LexicMap rows of the chosen accessions |
-| `walk` | the collapsed alignment, reference row first | `--per-accession`, `--flagged`, `--accession-table`, `--reconstructed`, `--alts`, `--bubbles`, `--snv-table`, `--vcf-dir DIR` |
-| `tile` | the collapsed alignment, reference row first | `--per-accession`, `--flagged`, `--accession-table`, `--catalogue`, `--a2m` |
+| `walk` | the collapsed alignment, reference row first (left uncollapsed by `--no-merge`) | `--per-accession`, `--flagged`, `--accession-table`, `--reconstructed`, `--alts`, `--bubbles`, `--snv-table`, `--vcf-dir DIR` |
+| `tile` | the collapsed alignment, reference row first (left uncollapsed by `--no-merge`) | `--per-accession`, `--flagged`, `--accession-table`, `--catalogue`, `--a2m` |
+| `merge` | the collapsed alignment of every input, reference row first | `--accession-table`: the input and the haplotype of each accession in it |
 | `sieve` | the promoted records, behind the reference row when the input has one | none |
 
 **The accession table is where per-accession data lives.** `walk --accession-table` and
@@ -224,6 +233,10 @@ accession, and it joins to the alignment through `haplotype_id`. The two tables 
 column names `accession`, `status`, `haplotype_id`, `indels`, `n_stops` and `stop_codons` and
 the vocabulary of `status`. The walker's table also carries each object's `source`, `bytes`,
 `sha256` and `etag`, which is what `inputs.objects` summarises.
+
+`merge --accession-table` is a narrower table with the same key: `accession`, `input` and
+`haplotype_id`, one row per accession in the merged alignment. It supplies the `haplotype_id`
+that the tables of `--no-merge` runs leave empty, and joins to them on `accession`.
 
 ## File naming
 
@@ -253,6 +266,7 @@ Measured on real runs, with schema 3:
 | `walk`, one accession (`SRR8209082` against HIV-1 *pol*) | 1 | 3.7 KB |
 | `tile`, *C. auris* ERG11 | 8,395 accessions | 8.5 KB (2.76 MB under schema 2) |
 | `stratify`, SARS-CoV-2 kmindex shards | 5,138,371 accessions | 1.7 KB |
+| `merge`, the ERG11 cohort tiled as three pieces | 7,498 accessions | 1.1 KB |
 | `sieve`, the ERG11 alignment | 283 records | 1.1 KB |
 
 The walker's summary is the same size for one accession as for twenty thousand, because every
@@ -297,6 +311,7 @@ version floors in `src/disassembler/resolve.py` are what do.
 | `stratify` | one accession of the discovery output | `format` (what the input was recognised as), `records` (the kmindex records or LexicMap queries it held) | `bins.underfilled`; `accessions.not_selected`; `input`: what was dropped while reading | accessions available and selected, the score range, and per bin the requested, available and selected counts |
 | `walk` | one accession | `grid`, `objects` | three groups: `accessions` (eleven outcomes, among them `unplaced`, `flagged_frameshift` and `flagged_premature_stops`), `alleles` (eight reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) | reconstructed and clean counts, distinct haplotypes, wild-type count and fraction, entropy, coverage and identity quantiles, counts of alternatives, bubbles and SNV sites |
 | `tile` | one accession | nothing | `rows` (five reasons a table row was unusable) and `accessions` (four flags) | tiers, quantiles, entropy (raw, full-coverage and folded), wild-type count and fraction, the ten most frequent haplotypes |
+| `merge` | one accession counted in an input | `alignments`: how many inputs were read, and how many in each form (`per_accession`, `collapsed`) | `accessions.clean_partial`: rows of `tile --include-partials` passed over | clean count, distinct haplotypes, accessions with trusted indels, wild-type count and fraction, entropy, under the names `walk` uses |
 | `sieve` | one input record | nothing | `records`: `exact_duplicates` (null under `--no-dedup`, where copies are not counted apart), `failed_gates`, `no_kmers`, `not_promoted` | records in, unique and promoted, and whether a reference row was carried through; `wildtype_restored`, the wild-type rows (`tag=WT`) written although the sieve had not promoted them, null when the input has none; under `--month-partition`, how many records carry a month (`dated`) and how many months there are (`months`), both null otherwise |
 
 ## Migration from the 0.1.x summaries
@@ -322,7 +337,7 @@ version floors in `src/disassembler/resolve.py` are what do.
   reconstructed but could not be placed on the reference grid. Both are negatives, not errors,
   and both are counted under `discards.accessions`.
 - **Two walker exit codes moved.** A command line the walker refuses exits 2, as it does in
-  the other three tools, where 0.1.x returned 1. A GraphAligner that is missing or will not
+  the other tools, where 0.1.x returned 1. A GraphAligner that is missing or will not
   start exits 127, where 0.1.x returned 1.
 - **Removed commands write nothing.** `harvest`, `fetch`, `msa` and the three composites are
   gone, and with them the per-target score files, the composite manifests and the `msa`

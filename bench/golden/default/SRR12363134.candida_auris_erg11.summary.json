@@ -47,7 +47,8 @@
     "frameshift_min_span": 30,
     "indel_edge_window": 10,
     "align": "nt",
-    "align_scores": {"match": 1, "mismatch": -2, "gap_open": 12, "gap_extend": 1}
+    "align_scores": {"match": 1, "mismatch": -2, "gap_open": 12, "gap_extend": 1},
+    "merge": true
   },
   "run": {
     "status": "ok",

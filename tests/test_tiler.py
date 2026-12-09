@@ -2025,6 +2025,174 @@ class TestIndelProteinChanges(unittest.TestCase):
         self.assertEqual(rec["num_aa_muts"], "1")
 
 
+class TestNoMerge(unittest.TestCase):
+    """`--no-merge`: the tier 1 rows are written as they stream and nothing is collapsed, so
+    a cohort tiled in pieces can be collapsed once, by `disassembler merge`."""
+
+    ROWS = [("A1", *_del(30, 6)), ("WT1", CDS60, CDS60), ("INS", *_ins(29, "GCA")),
+            ("WT2", CDS60, CDS60), ("EDGE", *_ins(4, "T")),
+            ("PART", CDS60[:36], CDS60[:36]),
+            ("STOP", CDS60, CDS60[:12] + "TAA" + CDS60[15:])]
+    NULL = ("clean_unique_haplotypes", "shannon_entropy_bits", "top_haplotypes")
+
+    def setUp(self):
+        self.test_dir = tempfile.TemporaryDirectory()
+        self.dir = Path(self.test_dir.name)
+        self.ref = self.dir / "cds60.fasta"
+        self.ref.write_text(f">cds60\n{CDS60}\n")
+        lines = ["sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq"]
+        for acc, qseq, sseq in self.ROWS:
+            end = 36 if acc == "PART" else 60
+            lines.append(f"{acc}\t99.0\t{end / 0.6:.1f}\t1\t{end}\t{qseq}\t{sseq}")
+        self.tsv = self.dir / "hits.tsv"
+        self.tsv.write_text("\n".join(lines) + "\n")
+
+    def tearDown(self):
+        self.test_dir.cleanup()
+
+    def run_tile(self, name, *flags, tsv=None):
+        """`(exit code, stdout, stderr, -o path)` of one command-line run."""
+        import contextlib, io as _io
+        from disassembler import cli
+        out, err = _io.StringIO(), _io.StringIO()
+        path = self.dir / f"{name}.fasta"
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["tile", "--ref", str(self.ref), "--input", str(tsv or self.tsv),
+                           "-o", str(path), *flags])
+        return rc, out.getvalue(), err.getvalue(), path
+
+    def summary(self, name):
+        return json.loads((self.dir / f"{name}.summary.json").read_text())
+
+    def test_the_alignment_is_the_rows_per_accession_writes(self):
+        rc, _, err, _ = self.run_tile("d", "--per-accession")
+        self.assertEqual(rc, 0, err)
+        per = (self.dir / "d.accessions.fasta").read_bytes()
+        self.assertEqual(per.count(b">"), 6, "the reference row and five clean rows")
+
+        rc, log, err, out = self.run_tile("n", "--no-merge")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.read_bytes(), per)
+        self.assertEqual(sorted(q.name for q in self.dir.glob("n.*")),
+                         ["n.fasta", "n.summary.json"])
+        self.assertIn("(5 accessions, not collapsed, plus the reference row)", log)
+        self.assertIn("`disassembler merge` collapses this alignment", log)
+        self.assertNotIn("Top Clean Haplotypes", log)
+
+        # The partials widen --per-accession, never -o: its rows are still the ones counted.
+        rc, _, err, out = self.run_tile("w", "--no-merge", "--per-accession",
+                                        "--include-partials")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.read_bytes(), per)
+        wide = (self.dir / "w.accessions.fasta").read_text()
+        self.assertIn(">PART ", wide)
+        self.assertEqual(wide.count(">"), 7)
+        self.assertEqual(self.summary("w")["run"]["n_ok"], 5)
+
+    def test_the_table_names_no_haplotype_and_the_summary_says_what_was_not_computed(self):
+        self.assertEqual(self.run_tile("d", "--accession-table")[0], 0)
+        self.assertEqual(self.run_tile("n", "--no-merge", "--accession-table")[0], 0)
+        was, now = records_of(self.dir / "d"), records_of(self.dir / "n")
+        self.assertEqual([r["haplotype_id"] for r in was],
+                         ["haplotype_00002", "haplotype_00001", "haplotype_00003",
+                          "haplotype_00001", "haplotype_00001", "", ""])
+        self.assertTrue(all(r["haplotype_id"] == "" for r in now))
+        for r in was:
+            r["haplotype_id"] = ""
+        self.assertEqual(was, now, "every other column is the same")
+
+        d, n = self.summary("d"), self.summary("n")
+        self.assertIs(d["settings"]["merge"], True)
+        self.assertIs(n["settings"]["merge"], False)
+        null = self.NULL + lms.COVERAGE_INDEPENDENT_KEYS
+        self.assertEqual(len(null), 12)
+        self.assertEqual(list(d["cohort"]), list(n["cohort"]), "the keys and their order")
+        for key in d["cohort"]:
+            if key in null:
+                self.assertIsNotNone(d["cohort"][key], key)
+                self.assertIsNone(n["cohort"][key], key)
+            else:
+                self.assertEqual(d["cohort"][key], n["cohort"][key], key)
+        self.assertEqual((n["cohort"]["wildtype_count"], n["cohort"]["wildtype_fraction"]),
+                         (3, 0.6))
+        self.assertEqual(d["settings"], {**n["settings"], "merge": True})
+        self.assertEqual((d["run"]["n_ok"], d["discards"]), (n["run"]["n_ok"], n["discards"]))
+
+    def test_the_null_keys_are_the_ones_the_collapse_computes(self):
+        from collections import Counter
+        got = lms.coverage_independent_haplotypes(Counter({(CDS60, ()): 2}), {}, CDS60, 60)
+        self.assertEqual(tuple(got), lms.COVERAGE_INDEPENDENT_KEYS)
+
+    def test_nothing_is_collapsed(self):
+        from unittest import mock
+
+        def never(*a, **kw):
+            raise AssertionError("the collapse ran under no_merge")
+        requested = dict.fromkeys(lms.OPTIONAL)
+        requested["accession_table"] = outputs.DERIVE
+        paths = outputs.resolve(str(self.dir / "x.fasta"), requested, lms.OPTIONAL)
+        with mock.patch.object(lms, "coverage_independent_haplotypes", never), \
+                mock.patch.object(lms.alignment, "write_collapsed", never), \
+                mock.patch.object(lms.alignment, "rewrite_ids", never):
+            s = lms.stream_lexicmap_to_msa(paths=paths, ref_path=str(self.ref),
+                                           file_path=str(self.tsv), no_merge=True)
+            with self.assertRaises(AssertionError):
+                lms.stream_lexicmap_to_msa(paths=paths, ref_path=str(self.ref),
+                                           file_path=str(self.tsv))
+        self.assertEqual(s["cohort"]["clean_full_length"], 5)
+        # The collapsed run that failed above left the uncollapsed one's files alone.
+        self.assertEqual((self.dir / "x.fasta").read_text().count(">"), 6)
+
+    def test_what_describes_haplotypes_is_refused(self):
+        for flag in ("--catalogue", "--a2m"):
+            rc, log, err, out = self.run_tile("r", "--no-merge", flag)
+            self.assertEqual(rc, 2, err)
+            self.assertIn(f"{flag} describes the collapsed haplotypes", err)
+            self.assertTrue(err.startswith("USAGE:\n    disassembler tile "), err)
+            self.assertEqual([q.name for q in self.dir.glob("r.*")], [])
+        requested = dict.fromkeys(lms.OPTIONAL)
+        requested["catalogue"] = outputs.DERIVE
+        paths = outputs.resolve(str(self.dir / "r.fasta"), requested, lms.OPTIONAL)
+        with self.assertRaisesRegex(ValueError, "no_merge"):
+            lms.stream_lexicmap_to_msa(paths=paths, ref_path=str(self.ref),
+                                       file_path=str(self.tsv), no_merge=True)
+
+    def test_a_rerun_removes_what_the_collapsed_run_wrote_beside_it(self):
+        rc, _, err, out = self.run_tile("s", "--catalogue", "--a2m", "--accession-table")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(q.name for q in self.dir.glob("s.*")),
+                         ["s.a2m", "s.accessions.tsv", "s.fasta", "s.haplotypes.tsv",
+                          "s.summary.json"])
+        self.assertIn(">haplotype_00001 count=3", out.read_text())
+        rc, _, err, out = self.run_tile("s", "--no-merge")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(q.name for q in self.dir.glob("s.*")),
+                         ["s.fasta", "s.summary.json"])
+        self.assertNotIn("haplotype_", out.read_text())
+
+    def test_an_empty_alignment_is_still_exit_1_unless_allowed(self):
+        tsv = self.dir / "flagged.tsv"
+        tsv.write_text("\n".join(self.tsv.read_text().splitlines()[:1]
+                                 + self.tsv.read_text().splitlines()[-1:]) + "\n")
+        rc, _, err, out = self.run_tile("e", "--no-merge", tsv=tsv)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("--allow-empty", err)
+        self.assertEqual(out.read_text(), f">REFERENCE_cds60 len=60 type=reference\n{CDS60}\n")
+        s = self.summary("e")
+        self.assertEqual((s["run"]["exit_code"], s["settings"]["merge"]), (1, False))
+        rc, _, err, _ = self.run_tile("e", "--no-merge", "--allow-empty", tsv=tsv)
+        self.assertEqual(rc, 0, err)
+
+    def test_a_run_that_fails_still_says_which_it_was(self):
+        bad = self.dir / "bad.tsv"
+        bad.write_text("sgenome\tpident\nA1\t99.0\n")
+        for flags, want in ((["--no-merge"], False), ([], True)):
+            rc, _, err, _ = self.run_tile("f", *flags, tsv=bad)
+            self.assertEqual(rc, 1, err)
+            s = self.summary("f")
+            self.assertEqual((s["run"]["status"], s["settings"]["merge"]), ("failed", want))
+
+
 class TestSharedHelpers(unittest.TestCase):
     """Helpers that existed twice, or in a form that could not scale."""
 

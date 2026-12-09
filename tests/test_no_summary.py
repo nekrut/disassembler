@@ -135,9 +135,29 @@ class TestSieve(Work):
         self.assertEqual([p.name for p in self.dir.iterdir()], ["in.fasta"])
 
 
+class TestMerge(Work):
+    ROWS = (">REFERENCE_gene len=12 type=reference\nATGGCTGAATAA\n"
+            ">SRR001 cov=1.0000 pid=100.00 status=CLEAN_FULL_LENGTH\nATGGCTGAATAA\n")
+
+    def test_the_alignment_is_written_without_a_summary(self):
+        out, _ = self.check(["merge", "-i", self.write("rows.fasta", self.ROWS)], "all.fasta")
+        self.assertEqual(out.read_text().splitlines()[0],
+                         ">REFERENCE_gene len=12 count=1 type=reference")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ["all.fasta", "rows.fasta"])
+
+    def test_a_failed_run_writes_none_either(self):
+        src = self.write("rows.fasta", self.ROWS.replace("len=12", "len=13"))
+        rc, _, err = main(["merge", "-i", src, "-o", str(self.dir / "all.fasta"),
+                           "--no-summary"])
+        self.assertEqual(rc, 1)
+        self.assertIn("disassembler merge: error: ", err)
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["rows.fasta"])
+
+
 class TestHelp(unittest.TestCase):
     def test_every_python_tool_offers_it_in_the_same_words(self):
-        for tool in ("stratify", "tile", "sieve"):
+        for tool in ("stratify", "tile", "merge", "sieve"):
             with self.subTest(tool=tool):
                 _, text, _ = main([tool, "--help"])
                 want = "\n".join(helptext.entry(helptext.flag_head(None, "--no-summary"),

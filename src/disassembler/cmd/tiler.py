@@ -36,6 +36,10 @@ What it does, in order:
      `clean_full_pident_sum` and `clean_full_samples` are keyed by the merged sequence, so on
      a divergent target this approaches one entry per accession. The ROW count is what
      streams, and rows are what is unbounded.
+
+     `--no-merge` skips this step: `-o` is then the tier 1 rows as they stream, for
+     `disassembler merge` to collapse with other runs, and memory is the accession names
+     alone.
   5. **Reports the regime**: coverage and identity quantiles, and a warning when the target is
      divergent enough (median pident < 85% or cov < 0.60) that `logan-walker` is the better
      route.
@@ -44,7 +48,8 @@ Outputs. `-o FILE` names the one default output; the rest are written on request
 path given or, with the flag alone, to a name derived from `-o`:
 
   -o FILE              the alignment: the reference row, then each distinct clean
-                       full-length row with its count
+                       full-length row with its count (under --no-merge, one row per
+                       clean full-length accession instead)
   --per-accession      the same alignment before collapsing: the reference row, then one
                        row per clean accession (--include-partials adds tier 2)
   --catalogue          one line per haplotype: mutations, class, frequency, samples
@@ -61,16 +66,16 @@ sample deletes, is `-`, so at the default --min-cov 0.80 a clean row can be a fi
 its deletions; under --require-full-length the only `-` are in-frame deletions.
 """
 
-import os
 import sys
-import math
 import json
 
 from disassembler import __version__
+from disassembler import alignment
 from disassembler import galaxy
 from disassembler import helptext
 from disassembler import outputs
 from disassembler import summary as summary_io
+from disassembler.alignment import reference_row, shannon_bits
 import time
 import argparse
 import array
@@ -367,6 +372,15 @@ def _covered_runs(seq: str):
     return runs
 
 
+# What `coverage_independent_haplotypes` reports. All null under --no-merge.
+COVERAGE_INDEPENDENT_KEYS = (
+    "full_coverage_rows", "clean_unique_haplotypes_full_coverage",
+    "shannon_entropy_bits_full_coverage", "partial_rows_folded", "partial_rows_unresolved",
+    "clean_unique_haplotypes_folded", "shannon_entropy_bits_folded",
+    "wildtype_compatible_count", "wildtype_fraction_folded",
+)
+
+
 def coverage_independent_haplotypes(haps, hap_indels, ref_seq: str, ref_len: int) -> dict:
     """Haplotype counts that do not move when an accession's contigs stop short.
 
@@ -468,19 +482,6 @@ def coverage_independent_haplotypes(haps, hap_indels, ref_seq: str, ref_len: int
     return out
 
 
-def shannon_bits(counts) -> float:
-    """Shannon entropy in bits over a list of counts."""
-    total = sum(counts)
-    if total <= 0:
-        return 0.0
-    h = 0.0
-    for c in counts:
-        if c > 0:
-            pr = c / total
-            h -= pr * math.log2(pr)
-    return h
-
-
 # On-request outputs: name -> (word, extension) of the path derived from -o.
 OPTIONAL = {
     "per_accession": ("accessions", "fasta"),
@@ -493,13 +494,6 @@ OPTIONAL = {
 TABLE_COLUMNS = ("accession", "coverage", "mean_pident", "status", "tier", "n_stops",
                  "stop_codons", "hsps_merged", "indels", "n_conflicts", "conflict_sites",
                  "haplotype_id")
-
-
-def reference_row(ref_name: str, ref_len: int, ref_seq: str, count: int = None) -> str:
-    """The first record of every alignment this suite writes. `sieve` recognises it by
-    `type=reference`. The collapsed form carries the number of rows behind it."""
-    n = "" if count is None else f" count={count}"
-    return f">REFERENCE_{ref_name} len={ref_len}{n} type=reference\n{ref_seq}\n"
 
 
 def tile_accession_hsps(hsps: list, ref_len: int, min_pident: float, min_coverage: float,
@@ -1075,6 +1069,7 @@ def stream_lexicmap_to_msa(
     paths: dict = None,
     include_partials: bool = False,
     allow_empty: bool = False,
+    no_merge: bool = False,
 ) -> dict:
     """
     Main streaming pipeline:
@@ -1086,6 +1081,8 @@ def stream_lexicmap_to_msa(
         3-6. Flagged (internal stops, low coverage, a frameshift, or mixed HSPs)
     - Writes the alignment to `paths["primary"]` and whichever of the on-request outputs
       `paths` names (see `OPTIONAL` and `outputs.resolve`).
+    - With `no_merge`, nothing is collapsed: the primary output is the tier 1 rows as they
+      stream, for `disassembler merge`, and no haplotype is counted, ranked or described.
     """
     # Which of the three inputs this run read, for `inputs.source`. A summary that does not
     # say what it consumed cannot be checked against anything.
@@ -1227,8 +1224,15 @@ def stream_lexicmap_to_msa(
     if idx_qlen is None:
         print(f"[*] no qlen column; skipping the reference length agreement check.")
 
+    if no_merge and (paths["catalogue"] or paths["a2m"]):
+        raise ValueError("the catalogue and the A2M describe haplotypes, which no_merge "
+                         "does not compute")
+
     staged = outputs.Staged()
-    f_acc = f_flagged = f_table = None
+    f_rows = f_acc = f_flagged = f_table = None
+    if no_merge:
+        f_rows = staged.open(paths["primary"])
+        f_rows.write(reference_row(ref_name, ref_len, ref_seq))
     if paths["per_accession"]:
         f_acc = staged.open(paths["per_accession"])
         f_acc.write(reference_row(ref_name, ref_len, ref_seq))
@@ -1248,6 +1252,7 @@ def stream_lexicmap_to_msa(
     clean_full_pident_sum = defaultdict(float)
     clean_full_samples = defaultdict(list)
     hap_indels = {}   # haplotype key -> its trusted Indel list
+    count_wildtype = 0   # tier 1 rows identical to the reference; needs no collapse
 
     # Counters, not lists: one Python float per accession is about 177 B, so lists would be
     # 384 MB at 2M accessions and break the memory bound this module documents. Coverage is
@@ -1295,7 +1300,7 @@ def stream_lexicmap_to_msa(
         nonlocal total_accessions, count_clean_full, count_clean_partial
         nonlocal count_flagged_stops, count_flagged_low_cov, count_flagged_frameshift
         nonlocal count_flagged_mixed, count_conflict_sites
-        nonlocal count_clean_full_with_indels
+        nonlocal count_clean_full_with_indels, count_wildtype
         nonlocal total_rescued_multihsp, total_single_hsp_full
         nonlocal cov_ge_50_count, cov_ge_50_stops
 
@@ -1368,18 +1373,25 @@ def stream_lexicmap_to_msa(
             if trusted:
                 count_clean_full_with_indels += 1
 
-            key = (merged_seq, tuple(e.notation() for e in trusted))
-            hap_token = f"#{hap_first_seen.setdefault(key, len(hap_first_seen))}"
-            clean_full_haps[key] += 1
-            clean_full_pident_sum[key] += mean_pid
-            hap_indels.setdefault(key, trusted)
-            samples = clean_full_samples[key]
-            if len(samples) < sample_cap and acc not in samples:
-                samples.append(acc)
+            if merged_seq == ref_seq and not trusted:
+                count_wildtype += 1
+            row = (f">{acc} cov={cov:.4f} pid={mean_pid:.2f} "
+                   f"status=CLEAN_FULL_LENGTH{indel_tag}\n{merged_seq}\n")
+            if no_merge:
+                hap_token = ""
+                f_rows.write(row)
+            else:
+                key = (merged_seq, tuple(e.notation() for e in trusted))
+                hap_token = f"#{hap_first_seen.setdefault(key, len(hap_first_seen))}"
+                clean_full_haps[key] += 1
+                clean_full_pident_sum[key] += mean_pid
+                hap_indels.setdefault(key, trusted)
+                samples = clean_full_samples[key]
+                if len(samples) < sample_cap and acc not in samples:
+                    samples.append(acc)
 
             if f_acc is not None:
-                f_acc.write(f">{acc} cov={cov:.4f} pid={mean_pid:.2f} "
-                            f"status=CLEAN_FULL_LENGTH{indel_tag}\n{merged_seq}\n")
+                f_acc.write(row)
 
         elif tiling.covered and cov >= min_coverage_partial and stops_ok and frame_ok and mixed_ok:
             status = "CLEAN_PARTIAL"
@@ -1624,7 +1636,7 @@ def stream_lexicmap_to_msa(
 
     except BaseException:
         # Whatever went wrong, this run's half-written outputs do not survive it.
-        for fh in (f_acc, f_flagged, f_table):
+        for fh in (f_rows, f_acc, f_flagged, f_table):
             if fh is not None:
                 fh.close()
         staged.abort()
@@ -1638,7 +1650,7 @@ def stream_lexicmap_to_msa(
             stream.detach()
         else:
             stream.close()
-        for fh in (f_acc, f_flagged, f_table):
+        for fh in (f_rows, f_acc, f_flagged, f_table):
             if fh is not None:
                 fh.close()
 
@@ -1731,24 +1743,22 @@ def stream_lexicmap_to_msa(
 
     # The same cohort measured without the coverage artefact. Additive; the fields
     # above keep their meaning so runs already done stay comparable.
-    coverage_independent = coverage_independent_haplotypes(
-        clean_full_haps, hap_indels, ref_seq, ref_len)
+    if no_merge:
+        coverage_independent = dict.fromkeys(COVERAGE_INDEPENDENT_KEYS)
+    else:
+        coverage_independent = coverage_independent_haplotypes(
+            clean_full_haps, hap_indels, ref_seq, ref_len)
 
-    print(f"\n---> Writing the alignment to '{paths['primary']}'...")
+    hap_id = alignment.haplotype_id
 
-    def hap_id(rank):
-        return f"haplotype_{rank:05d}"
-
-    with staged.open(paths["primary"]) as f_fa:
-        f_fa.write(reference_row(ref_name, ref_len, ref_seq, count_clean_full))
-        for rank, ((seq, indels), count) in enumerate(sorted_haplotypes, 1):
-            freq = count / count_clean_full if count_clean_full > 0 else 0
-            is_wt = (seq == ref_seq and not indels)
-            tag = "WT" if is_wt else f"variant_rank_{rank}"
-            # An insertion has no column, so the row alone cannot show it; the header does.
-            indel_tag = f" indels={','.join(indels)}" if indels else ""
-            f_fa.write(f">{hap_id(rank)} count={count} freq={freq:.5f} tag={tag}{indel_tag}\n"
-                       f"{seq}\n")
+    if no_merge:
+        # Already written, row by row. Every container below is empty.
+        print(f"\n---> The alignment is in '{paths['primary']}', not collapsed.")
+    else:
+        print(f"\n---> Writing the alignment to '{paths['primary']}'...")
+        with staged.open(paths["primary"]) as f_fa:
+            alignment.write_collapsed(f_fa, ref_name, ref_len, ref_seq, sorted_haplotypes,
+                                      count_clean_full)
 
     if paths["a2m"]:
         with staged.open(paths["a2m"]) as f:
@@ -1756,19 +1766,11 @@ def stream_lexicmap_to_msa(
             for rank, ((seq, _indels), count) in enumerate(sorted_haplotypes, 1):
                 f.write(f">hap_{rank}_count_{count}/1-{ref_len}\n{seq}\n")
 
-    if f_table is not None:
+    if f_table is not None and not no_merge:
         # Second pass over the table: first-seen order -> the id the alignment uses.
-        final_id = {}
-        for rank, (key, _count) in enumerate(sorted_haplotypes, 1):
-            final_id[f"#{hap_first_seen[key]}"] = hap_id(rank)
-        part = staged.part(paths["accession_table"])
-        tmp = part.with_name(part.name + ".ids")
-        with open(part, encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as dst:
-            dst.write(next(src))
-            for line in src:
-                head, _tab, token = line.rstrip("\n").rpartition("\t")
-                dst.write(f"{head}\t{final_id.get(token, '')}\n")
-        os.replace(tmp, part)
+        final_id = {f"#{hap_first_seen[key]}": hap_id(rank)
+                    for rank, (key, _count) in enumerate(sorted_haplotypes, 1)}
+        alignment.rewrite_ids(staged.part(paths["accession_table"]), final_id)
 
     def describe(rank, key, count):
         """One haplotype's catalogue row, as a dict."""
@@ -1894,6 +1896,7 @@ def stream_lexicmap_to_msa(
             "max_records": max_records,
             "samples_per_haplotype": sample_cap,
             "include_partials": include_partials,
+            "merge": not no_merge,
         },
         "run": summary_io.run_block(
             status=summary_io.status_of(total_accessions, count_clean_full),
@@ -1933,17 +1936,17 @@ def stream_lexicmap_to_msa(
             "single_hsp_full_length_accessions": total_single_hsp_full,
             "clean_full_length_with_indels": count_clean_full_with_indels,
             "premature_stop_rate_pct_at_50cov": round(stop_rate_ge_50, 2),
-            "clean_unique_haplotypes": len(sorted_haplotypes),
-            "shannon_entropy_bits": round(shannon_entropy, 4),
-            "wildtype_count": clean_full_haps.get((ref_seq, ()), 0),
+            # The haplotype statistics are null under --no-merge, where nothing is collapsed.
+            "clean_unique_haplotypes": None if no_merge else len(sorted_haplotypes),
+            "shannon_entropy_bits": None if no_merge else round(shannon_entropy, 4),
+            "wildtype_count": count_wildtype,
             "wildtype_fraction": (
-                round(clean_full_haps.get((ref_seq, ()), 0) / count_clean_full, 6)
-                if count_clean_full > 0 else 0
+                round(count_wildtype / count_clean_full, 6) if count_clean_full > 0 else 0
             ),
             **coverage_independent,
             "cov": summary_io.quantiles_from_counts(cov_counts, 1.0 / ref_len),
             "pident": summary_io.quantiles(all_pids),
-            "top_haplotypes": top_preview,
+            "top_haplotypes": None if no_merge else top_preview,
         },
     }
     # Everything written; swap the whole set in at once, then record it.
@@ -1951,9 +1954,10 @@ def stream_lexicmap_to_msa(
     summary_io.write(paths["summary"],
                      **{k: v for k, v in summary_data.items() if k != "schema"})
 
-    print(f"     [✓] Alignment             : {paths['primary']} "
-          f"({len(sorted_haplotypes)} haplotypes of {count_clean_full:,} accessions, "
-          f"plus the reference row)")
+    held = (f"{count_clean_full:,} accessions, not collapsed" if no_merge else
+            f"{len(sorted_haplotypes)} haplotypes of {count_clean_full:,} accessions")
+    print(f"     [✓] Alignment             : {paths['primary']} ({held}, plus the "
+          f"reference row)")
     for name, what in (("per_accession", "Per-accession rows"), ("catalogue", "Catalogue"),
                        ("accession_table", "Accession table"), ("flagged", "Flagged rows"),
                        ("a2m", "A2M")):
@@ -1961,6 +1965,11 @@ def stream_lexicmap_to_msa(
             print(f"     [✓] {what:<22}: {paths[name]}")
     if paths["summary"]:
         print(f"     [✓] Summary JSON          : {paths['summary']}")
+
+    if no_merge:
+        print("\n[*] Nothing was collapsed (--no-merge): `disassembler merge` collapses this "
+              "alignment, alone or with those of other runs.")
+        return summary_data
 
     print("\n" + "=" * 80)
     print(f" Top Clean Haplotypes ({ref_name})")
@@ -1998,6 +2007,7 @@ def add_parser(subparsers):
     outputs.add_output_flag(g, help=shared["--output"])
     outputs.add_no_summary(g)
     outputs.add_allow_empty(g, "the alignment")
+    g.add_argument("--no-merge", action="store_true", help=shared["--no-merge"])
     g = parser.add_argument_group(description=helptext.ON_REQUEST)
     outputs.add_optional_output(g, "--per-accession", OPTIONAL["per_accession"],
                                 help=shared["--per-accession"])
@@ -2094,6 +2104,7 @@ def _write_failed_summary(paths: dict, args, started: float, error: str) -> None
                 "max_records": args.max_records,
                 "samples_per_haplotype": args.samples_per_haplotype,
                 "include_partials": args.include_partials,
+                "merge": not args.no_merge,
             },
             run=summary_io.run_block("failed", started, time.time() - started, 0, 0,
                                      error=error),
@@ -2149,6 +2160,10 @@ def run(args) -> int:
     if args.include_partials and not paths["per_accession"]:
         return helptext.fail("tile", "--include-partials widens --per-accession, which was "
                                      "not asked for", 2)
+    for name, flag in (("catalogue", "--catalogue"), ("a2m", "--a2m")):
+        if args.no_merge and paths[name]:
+            return helptext.fail("tile", f"{flag} describes the collapsed haplotypes, which "
+                                         f"--no-merge leaves to `disassembler merge`", 2)
 
     started = time.time()
     try:
@@ -2174,6 +2189,7 @@ def run(args) -> int:
             paths=paths,
             include_partials=args.include_partials,
             allow_empty=args.allow_empty,
+            no_merge=args.no_merge,
         )
     except DatasetNotReady as e:
         # Deliberately no summary here. EX_TEMPFAIL says the input is not ready yet and the

@@ -10,8 +10,10 @@ message rather than decoded as garbage.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import io
+import sys
 import zlib
 from pathlib import Path
 
@@ -82,6 +84,20 @@ def open_text(path) -> io.TextIOWrapper:
     except ValueError:
         raw.close()
         raise ValueError(f"{path}: {ZSTD_REFUSED}") from None
+
+
+@contextlib.contextmanager
+def open_input(path):
+    """`open_text(path)` as a context manager, with `-` for standard input (left open)."""
+    if str(path) == "-":
+        fh = text_stream(sys.stdin.buffer, "standard input")
+        try:
+            yield fh
+        finally:
+            fh.detach()
+    else:
+        with open_text(path) as fh:
+            yield fh
 
 
 def read_text(path) -> str:

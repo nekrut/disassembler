@@ -2,7 +2,8 @@
 
 **Status:** first written 2026-11-18 for the six 0.1.0 wrappers, when three workflows were
 planned, one per composite subcommand. Rewritten 2026-12-08 for 0.2.0, which has no composites
-and four tools. Nothing here is built yet. The tools themselves are described in
+and four tools; `merge` made it five on 2026-12-09, which closed the open question about
+combining a scattered run. Nothing here is built yet. The tools themselves are described in
 [`../galaxy.md`](../galaxy.md).
 
 ## The two workflows
@@ -20,8 +21,11 @@ LexicMap route:  LexicMap search -> [stratify] -> tile -> [sieve] -> tree
   bins), to pick one query record out of several, or to write the list that a scattered `walk`
   is split from (see [Scatter](../galaxy.md#scatter)). On the LexicMap route its
   `--filtered-table` output is what goes into `tile`.
+- **`merge` is the step after a scattered engine.** When `walk` is mapped over the pieces of a
+  list, each job runs with `--no-merge` and the collection of alignments goes through `merge`,
+  which writes the alignment a single job would have. An unscattered route does not need it.
 - **`sieve` is optional**, and is whether the sieve step is connected. It takes either
-  engine's alignment and passes the reference row through.
+  engine's alignment, or `merge`'s, and passes the reference row through.
 - **The tree is not ours.** Both engines write a finished alignment on the reference's
   coordinates, so the last step is a tree tool Galaxy already has.
 - **The two routes can share a cohort.** One `stratify --filtered-table` on a LexicMap result
@@ -33,9 +37,6 @@ built with the IUC `bcftools merge` tool from the walker's per-accession VCFs.
 
 ## Questions still open
 
-- **Combining a scattered run.** Each `walk` job collapses its own rows, so the per-job
-  default outputs cannot simply be concatenated. The per-accession alignments can, but nothing
-  then re-collapses them into haplotypes with counts across jobs.
 - **A dedicated Logan Galaxy instance.** usegalaxy.org charges user storage and rate-limits
   API calls. A dedicated instance would make a unitig cache (`walk --fetch-only`) worth
   wrapping, perhaps as a data manager, and could allow a larger default `--max-size-mb`.

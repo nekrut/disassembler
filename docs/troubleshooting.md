@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Failure modes by symptom, with what to do about each. The exit codes are shared by the four
+Failure modes by symptom, with what to do about each. The exit codes are shared by the five
 tools and defined in [`summaries.md`](summaries.md#run); the walker's per-accession outcomes
 are in [`walker_reference.md`](walker_reference.md#exit-status).
 
@@ -19,7 +19,7 @@ are in [`walker_reference.md`](walker_reference.md#exit-status).
 
 ## A command from 0.1.x no longer works
 
-0.2.0 has four tools, and each writes one default output named by `-o`. What replaced what:
+0.2.0 has five tools, and each writes one default output named by `-o`. What replaced what:
 
 | 0.1.x | 0.2.0 |
 |---|---|
@@ -139,7 +139,7 @@ only from a run that reaches the end. Use the journal's `acc` column as the list
 a rerun can leave out. Both files are removed on a clean finish, so finding them means a run is
 in flight or one died here.
 
-The other three tools write each output at its final path only once it is complete, so a
+The other four tools write each output at its final path only once it is complete, so a
 killed run leaves nothing half-written under a name you asked for.
 
 ## The results look wrong
@@ -168,3 +168,30 @@ killed run leaves nothing half-written under a name you asked for.
 - **The sieve output has fewer accessions than the input, summed over `count=`.** The sieve
   thins haplotypes and does not re-add the counts of the rows it drops to the ones it keeps.
   A kept row's `count=` is its own.
+- **A cohort run in pieces has the same haplotype in every piece's alignment.** Each run
+  collapses its own rows, so the pieces' default outputs carry per-run counts and per-run
+  `haplotype_NNNNN` ids and cannot be concatenated. `disassembler merge` collapses them as one
+  cohort, and `--no-merge` on the runs leaves their alignments in the form it reproduces a
+  single run from. See [`merge.md`](merge.md).
+- **`haplotype_id` is empty for every accession, and the summary's haplotype count is
+  `null`.** The run was given `--no-merge`, so it numbered and counted nothing.
+  `disassembler merge --accession-table` writes the ids for the merged alignment.
+
+## `merge` refuses an input
+
+`merge` reads alignments as `walk`, `tile` and `merge` wrote them, and says in one line why a
+file is not one. The cases are listed in [`merge.md`](merge.md#what-it-refuses); the usual
+ones:
+
+- **"does not open with a reference row".** The file is another output of the run: the
+  flagged rows, the reconstructed sequences, an A2M or an accession table. A glob over a
+  run's directory picks these up; name the alignments, or keep them in a directory of their
+  own.
+- **"is here and in ...; an accession counts once".** Two inputs hold the same accession: a
+  piece given under two names, overlapping lists, or a run's `-o` under `--no-merge` beside
+  its own `--per-accession` file.
+- **"it has been sieved or cut short".** A collapsed alignment's counts no longer add up to
+  its reference row's. Merge first, then sieve.
+- **"rows on different references share no grid".** The runs were not given the same `--ref`
+  (the message carries both lengths and a digest of each sequence), or `walk` was given a
+  different `--grid-ref`.

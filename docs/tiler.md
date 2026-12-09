@@ -161,6 +161,12 @@ as `qcovHSP >= 80%`, even though together they cover all of it.
    assembly fragmentation as well as sequence diversity, and track sequencing depth. The
    summary carries coverage-independent figures beside them (the `*_full_coverage` and
    `*_folded` fields [below](#the-summary)).
+
+   **`--no-merge` skips this step.** The tier 1 rows are written to `-o` as they stream, one
+   per accession, and nothing is collapsed, counted or catalogued, so memory no longer grows
+   with the number of distinct haplotypes. It is for a cohort whose search left several
+   LexicMap tables: each is tiled with `--no-merge`, and one
+   [`disassembler merge`](merge.md) collapses them together.
 6. **Diagnoses the regime.** Coverage and identity quantiles and stop-codon rates go into the
    summary. Quantiles are interpolated linearly between the two neighbouring
    values (numpy's "linear"), so an even cohort's median sits between its two middle values
@@ -223,6 +229,15 @@ disassembler tile --ref queries/markers/candida_auris_erg11.fasta --genetic-code
 disassembler sieve --input erg11.fasta -o erg11.sieved.fasta
 ```
 
+A search that left several tables is tiled table by table and collapsed once, which gives the
+alignment one table holding all of them would (see [`merge.md`](merge.md)):
+
+```bash
+disassembler tile --ref gene.fasta --input hits_1.tsv.gz -o tiled/hits_1.fasta --no-merge
+disassembler tile --ref gene.fasta --input hits_2.tsv.gz -o tiled/hits_2.fasta --no-merge
+disassembler merge --input tiled/hits_1.fasta tiled/hits_2.fasta -o gene.fasta
+```
+
 `-o` names a file, the alignment, and every other output is named after it by replacing its
 final extension: `-o erg11.fasta` gives `erg11.summary.json`, `erg11.accessions.tsv` and so
 on. The directory is created if it does not exist. A flag given a path
@@ -233,7 +248,7 @@ outputs on one path, or an output over an input, is a usage error.
 
 | file | when | contents |
 |---|---|---|
-| `-o <FILE>` | always | the alignment: the reference row, then one row per distinct tier 1 haplotype, most common first, with its count and frequency |
+| `-o <FILE>` | always | the alignment: the reference row, then one row per distinct tier 1 haplotype, most common first, with its count and frequency. Under `--no-merge`, one row per tier 1 accession instead |
 | `<-o stem>.summary.json` | unless `--no-summary` | the run: provenance, settings, discards and cohort statistics |
 | `<-o stem>.accessions.fasta` | `--per-accession` | the alignment before collapsing: the reference row, then one row per tier 1 accession. `--include-partials` adds tier 2 |
 | `<-o stem>.accessions.tsv` | `--accession-table` | every accession, whatever became of it: coverage, identity, status, tier, stops, HSPs merged, indels, conflict sites, and the haplotype it joined |
@@ -271,6 +286,13 @@ and analyses weighted by how many accessions carry each variant:
 >REFERENCE_candida_auris_erg11 len=1575 type=reference
 >SRR12363164 cov=1.0000 pid=100.00 status=CLEAN_FULL_LENGTH
 ```
+
+**Under `--no-merge`** this form is what `-o` holds: the tier 1 rows, never tier 2, so the
+rows of `-o` are still the accessions the run counts as its result. `--per-accession` and
+`--include-partials` keep their meaning beside it. `--catalogue` and `--a2m` are refused
+(exit 2), because they describe the collapsed haplotypes, which the run leaves to
+`disassembler merge`. The accession table's `haplotype_id` is empty for every accession, and
+`disassembler merge --accession-table` supplies it for the merged alignment.
 
 **The accession table** is where everything per accession lives. One row per accession, in
 input order, including the ones that are in no FASTA:
@@ -340,6 +362,14 @@ own uncovered region would then be called wild type. On the *C. auris* ERG11 sea
 count is 283 distinct haplotypes among 7,498 clean accessions, and 26 once coverage is taken
 out of it.
 
+`settings.merge` says whether the run collapsed its rows. Under `--no-merge` it is `false`,
+and every figure that needs the collapse is `null` with its key kept:
+`clean_unique_haplotypes`, `shannon_entropy_bits`, `top_haplotypes` and the nine fields of
+the table above. The tier counts, the quantiles, the regime, `wildtype_count` and
+`wildtype_fraction` are counted row by row and are unchanged. The summary
+`disassembler merge` writes has the raw haplotype count and entropy for the merged cohort;
+the coverage-independent figures come only from a run that collapses.
+
 ## Exit status
 
 | exit | when |
@@ -363,6 +393,7 @@ alignment still holds the reference row.
 | `-o, --output <FILE>` | | the alignment |
 | `--no-summary` | off | do not write the summary |
 | `--allow-empty` | off | exit 0 when the alignment is empty |
+| `--no-merge` | off | leave the alignment uncollapsed: `-o` holds the reference row, then one row per tier 1 accession, for `disassembler merge`. Not with `--catalogue` or `--a2m` |
 | `--per-accession [<FILE>]` | `<-o stem>.accessions.fasta` | also write one row per clean accession |
 | `--include-partials` | off | add tier 2 to `--per-accession`. The collapsed alignment stays tier 1 only |
 | `--catalogue [<FILE>]` | `<-o stem>.haplotypes.tsv` | also write the haplotype catalogue |

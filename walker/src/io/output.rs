@@ -504,13 +504,22 @@ fn quantiles(mut v: Vec<f64>) -> String {
 }
 
 /// What the alignment came to, for the summary's `cohort` block.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct CleanStats {
     pub clean: usize,
-    pub unique_haplotypes: usize,
+    /// `None` under `--no-merge`, where nothing is collapsed.
+    pub unique_haplotypes: Option<usize>,
     pub wildtype: usize,
     pub with_indels: usize,
-    pub entropy_bits: f64,
+    /// `None` under `--no-merge`.
+    pub entropy_bits: Option<f64>,
+}
+
+impl CleanStats {
+    /// No alignment at all: `--fetch-only`.
+    pub fn empty() -> Self {
+        CleanStats { clean: 0, unique_haplotypes: Some(0), wildtype: 0, with_indels: 0, entropy_bits: Some(0.0) }
+    }
 }
 
 /// What the summary records that the per-accession results do not carry.
@@ -522,6 +531,8 @@ pub struct RunInfo<'a> {
     /// `None` for `--fetch-only`.
     pub grid: Option<&'a GridRef>,
     pub clean: CleanStats,
+    /// False under `--no-merge`.
+    pub merge: bool,
     /// The kinds of file this run wrote besides the summary, in a fixed order.
     pub outputs: Vec<&'static str>,
     pub started: SystemTime,
@@ -667,6 +678,7 @@ fn write_settings(w: &mut impl Write, run: &RunInfo) -> Result<()> {
                 Nucleotide.extend()
             ),
         ),
+        ("merge", run.merge.to_string()),
     ];
     writeln!(w, "  \"settings\": {{")?;
     for (i, (k, v)) in settings.iter().enumerate() {
@@ -816,7 +828,12 @@ fn write_cohort(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()> {
     writeln!(w, "  \"cohort\": {{")?;
     writeln!(w, "    \"reconstructed\": {},", hashes.len())?;
     writeln!(w, "    \"clean\": {},", c.clean)?;
-    writeln!(w, "    \"clean_unique_haplotypes\": {},", c.unique_haplotypes)?;
+    let or_null = |v: Option<String>| v.unwrap_or_else(|| "null".to_string());
+    writeln!(
+        w,
+        "    \"clean_unique_haplotypes\": {},",
+        or_null(c.unique_haplotypes.map(|n| n.to_string()))
+    )?;
     writeln!(w, "    \"clean_with_indels\": {},", c.with_indels)?;
     writeln!(w, "    \"wildtype_count\": {},", c.wildtype)?;
     writeln!(
@@ -824,7 +841,7 @@ fn write_cohort(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()> {
         "    \"wildtype_fraction\": {},",
         if c.clean > 0 { format!("{:.6}", c.wildtype as f64 / c.clean as f64) } else { "0".into() }
     )?;
-    writeln!(w, "    \"shannon_entropy_bits\": {:.4},", c.entropy_bits)?;
+    writeln!(w, "    \"shannon_entropy_bits\": {},", or_null(c.entropy_bits.map(|b| format!("{b:.4}"))))?;
     writeln!(
         w,
         "    \"aligned_aa\": {},",
@@ -1129,6 +1146,7 @@ mod tests {
             queries,
             grid: Some(grid),
             clean: c.stats(&s.results, grid),
+            merge: true,
             outputs: vec!["alignment"],
             started: SystemTime::UNIX_EPOCH,
             wall_seconds: 1.5,
@@ -1166,13 +1184,44 @@ mod tests {
         assert!(!text.contains("\"records\"") && !text.contains("SRR0"), "{text}");
         for needle in ["\"grid\": \"gene\"", "\"outputs\": [\"alignment\"]", "\"n_ok\": 3",
                        "\"clean\": 3", "\"wildtype_count\": 3", "\"reference_is_cds\": true",
-                       "\"align\": \"nt\"", "\"place\": "] {
+                       "\"align\": \"nt\"", "\"place\": ", "\"merge\": true\n",
+                       "\"clean_unique_haplotypes\": 1,", "\"shannon_entropy_bits\": 0.0000,"] {
             assert!(text.contains(needle), "{needle}\n{text}");
         }
         // A hundred times the accessions, the same size to within the digits of the counts.
         let (small, large) = (text.len(), std::fs::read_to_string(&b).unwrap().len());
         assert!(large < small + 64, "{small} bytes for 3 accessions, {large} for 300");
         assert!(small < 4096, "{small}");
+    }
+
+    /// Under --no-merge nothing is collapsed, so what only a collapse knows is null and
+    /// the rest is counted from the rows. The keys and their order do not change.
+    #[test]
+    fn an_uncollapsed_run_says_so_and_leaves_the_haplotype_statistics_null() {
+        let (grid, queries) = grid_of(&[("gene", REF)]);
+        let cfg = Config::default();
+        let s = summary_of(vec![
+            placed(0, "SRR0", REF, vec![], &grid),
+            placed(1, "SRR1", &with_base(REF, 30, b'C'), vec![], &grid),
+            placed(2, "SRR2", REF, vec![], &grid),
+        ]);
+        let keys = |text: &str| -> Vec<String> {
+            text.lines().filter_map(|l| l.trim().strip_prefix('"')).map(|l| l.split('"').next().unwrap().to_string()).collect()
+        };
+        let dir = tmp("nomerge");
+        let (a, b) = (dir.join("merged.json"), dir.join("uncollapsed.json"));
+        let merged = info(&cfg, &queries, &grid, &s);
+        write_summary(&s, &merged, &a).unwrap();
+        let run = RunInfo { clean: msa::uncollapsed_stats(&s.results, &grid), merge: false, ..merged };
+        write_summary(&s, &run, &b).unwrap();
+        let (was, text) = (std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap());
+        for needle in ["\"merge\": false\n", "\"clean\": 3,", "\"clean_unique_haplotypes\": null,",
+                       "\"wildtype_count\": 2,", "\"wildtype_fraction\": 0.666667,",
+                       "\"shannon_entropy_bits\": null,", "\"n_ok\": 3"] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
+        assert!(was.contains("\"clean_unique_haplotypes\": 2,") && was.contains("\"wildtype_count\": 2,"), "{was}");
+        assert_eq!(keys(&was), keys(&text));
     }
 
     /// One digest over every object read: independent of order, and of nothing else.
@@ -1206,7 +1255,8 @@ mod tests {
             cfg: &cfg,
             queries: &[],
             grid: None,
-            clean: CleanStats::default(),
+            clean: CleanStats::empty(),
+            merge: true,
             outputs: Vec::new(),
             started: SystemTime::UNIX_EPOCH,
             wall_seconds: 0.0,
@@ -1218,7 +1268,8 @@ mod tests {
         write_summary(&s, &run, &p).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         for needle in ["\"references\": null", "\"grid\": null", "\"external\": []",
-                       "\"reference_is_cds\": null", "\"objects\": {\"n\": 1, \"bytes\": 9", "\"outputs\": []"] {
+                       "\"reference_is_cds\": null", "\"objects\": {\"n\": 1, \"bytes\": 9", "\"outputs\": []",
+                       "\"clean_unique_haplotypes\": 0,", "\"shannon_entropy_bits\": 0.0000,"] {
             assert!(text.contains(needle), "{needle}\n{text}");
         }
     }

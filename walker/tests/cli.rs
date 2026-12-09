@@ -2576,6 +2576,123 @@ fn identical_rows_collapse_and_ties_keep_input_order() {
     }
 }
 
+/// `--no-merge`: nothing is collapsed. `-o` is the rows `--per-accession` writes, the table
+/// names no haplotype, and the summary leaves what only a collapse knows null. What counts
+/// as an empty alignment does not change.
+#[test]
+fn no_merge_leaves_the_rows_uncollapsed() {
+    let r = cds(100);
+    let (a, b) = (substituted(&r, 100), substituted(&r, 200));
+    let f = Fixture::samples(
+        "no-merge",
+        &[("gene", &r)],
+        &[("SRRA1", &a), ("SRRWT1", &r), ("SRRB1", &b), ("SRRWT2", &r), ("SRRA2", &a), ("SRRWT3", &r)],
+    );
+    let (code, err) = f.run(&[]);
+    assert_eq!(code, 0, "{err}");
+    let per = f.read("aln.accessions.fasta");
+    assert_eq!(records(&per).len(), 7);
+    assert!(f.summary().contains("\"merge\": true"), "{}", f.summary());
+
+    let out = f.cmd_ga("ga_align", "cache", &["--no-merge"]).output().unwrap();
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert_eq!(f.read("aln.fasta"), per, "-o is the per-accession form");
+    assert_eq!(f.read("aln.accessions.fasta"), per, "--per-accession still writes it");
+    assert!(f.table().iter().all(|row| row["haplotype_id"].is_empty() && row["status"] == "CLEAN_FULL_LENGTH"));
+    let summary = f.summary();
+    for needle in ["\"merge\": false", "\"clean\": 6", "\"clean_unique_haplotypes\": null",
+                   "\"wildtype_count\": 3", "\"wildtype_fraction\": 0.500000",
+                   "\"shannon_entropy_bits\": null", "\"n_ok\": 6", "\"exit_code\": 0"] {
+        assert!(summary.contains(needle), "{needle}:\n{summary}");
+    }
+    assert!(log.contains("6 in the alignment uncollapsed (--no-merge), 0 flagged"), "{log}");
+
+    // There is no alignment to leave uncollapsed.
+    let (code, err) = f.fetch_code("cache", &["--no-merge"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--no-merge") && err.contains("--fetch-only"), "{err}");
+
+    let g = Fixture::samples("no-merge-empty", &[("gene", &r)], &[("SRRSHIFT", &without(&r, 150, 1))]);
+    let (code, err) = g.run(&["--no-merge"]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(g.read("aln.fasta"), format!(">REFERENCE_gene len=300 type=reference\n{r}\n"));
+    let (code, err) = g.run(&["--no-merge", "--allow-empty"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+/// The fixtures `tests/test_merge.py` holds `disassembler merge` to: one cohort walked whole,
+/// and as two shards, each left uncollapsed (`--no-merge`) and collapsed. They are generated
+/// here and compared byte for byte, so neither engine's writer can drift from the other
+/// unseen. `LOGAN_WRITE_MERGE_FIXTURES=1 cargo test --release merge_fixtures` rewrites them.
+#[test]
+fn the_merge_fixtures_are_what_the_walker_writes() {
+    let r = cds(100);
+    let (a, b, c) = (substituted(&r, 100), substituted(&r, 200), substituted(&r, 250));
+    let (ins, del) = (with_insert(&r, 150, "GCAGCA"), without(&r, 60, 9));
+    // The wild type is not the first row, and the insertion shares its row. `a` and `b` tie
+    // over the whole cohort with `a` seen first, while the first shard alone holds `b` twice.
+    let samples: [(&str, &str); 12] = [
+        ("SRRA1", &a), ("SRRB1", &b), ("SRRWT1", &r), ("SRRINS1", &ins), ("SRRB2", &b), ("SRRDEL1", &del),
+        ("SRRC1", &c), ("SRRWT2", &r), ("SRRA2", &a), ("SRRDEL2", &del), ("SRRWT3", &r), ("SRRINS2", &ins),
+    ];
+    let f = Fixture::samples("merge-fixtures", &[("gene", &r)], &samples);
+    let walk = |part: &[(&str, &str)], extra: &[&str]| -> String {
+        let list: String = part.iter().map(|(acc, _)| format!("{acc}\n")).collect();
+        std::fs::write(f.dir.join("accs.txt"), list).unwrap();
+        let out = f.cmd_default("ga_align", extra).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        f.read("aln.fasta")
+    };
+    let mut made = vec![("walk_whole.fasta".to_string(), walk(&samples, &[]))];
+    for (i, part) in samples.chunks(6).enumerate() {
+        made.push((format!("walk_shard_{}.fasta", i + 1), walk(part, &["--no-merge"])));
+        made.push((format!("walk_shard_{}.collapsed.fasta", i + 1), walk(part, &[])));
+    }
+
+    let ids = |text: &str| -> Vec<String> {
+        records(text).iter().map(|(h, _)| h.split(" freq=").next().unwrap().to_string()).collect()
+    };
+    assert_eq!(
+        ids(&made[0].1),
+        [
+            "REFERENCE_gene len=300 count=12 type=reference",
+            "haplotype_00001 count=3",
+            "haplotype_00002 count=2",
+            "haplotype_00003 count=2",
+            "haplotype_00004 count=2",
+            "haplotype_00005 count=2",
+            "haplotype_00006 count=1",
+        ]
+    );
+    let whole = records(&made[0].1);
+    assert_eq!((whole[2].1.as_str(), whole[3].1.as_str()), (a.as_str(), b.as_str()), "a was seen first");
+    assert_eq!(records(&made[2].1)[1].1, b, "but the first shard, collapsed, opens with b");
+
+    let shared = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures");
+    if !shared.is_dir() {
+        // The crate packaged alone, without the Python side.
+        eprintln!("SKIP: {} is absent, so the merge fixtures cannot be checked", shared.display());
+        return;
+    }
+    let dir = shared.join("merge");
+    let rewrite = std::env::var_os("LOGAN_WRITE_MERGE_FIXTURES").is_some();
+    for (name, text) in &made {
+        let path = dir.join(name);
+        if rewrite {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, text).unwrap();
+            continue;
+        }
+        let want = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(
+            *text, want,
+            "{name} is no longer what the walker writes. If that is meant, rerun with \
+             LOGAN_WRITE_MERGE_FIXTURES=1 and check that tests/test_merge.py still passes"
+        );
+    }
+}
+
 /// The frame rule and the stop rule decide what is in the alignment, with the tiler's
 /// vocabulary and the tiler's escape flags.
 #[test]
