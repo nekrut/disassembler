@@ -65,6 +65,8 @@ SHARED = {
                             "[default: 0]",
     "--allow-frameshifts": "Keep a row whose reading frame stays shifted for 30 bases or "
                            "more, instead of flagging it",
+    "--require-full-length": "Require every reference position to be covered for a "
+                             "full-length row",
     "--allow-empty": "Exit 0 when the alignment is empty. Errors are never forgiven",
     "--no-merge": "Leave the alignment uncollapsed: -o holds the reference row, then one row "
                   "per clean accession, for disassembler merge",

@@ -912,9 +912,9 @@ def indel_protein_changes(ref_seq: str, row_seq: str, ref_aa: str, indels: list,
                           codon_table: dict = CODON_TABLE_11):
     """Protein changes for trusted in-frame indels, and the reference codons they cover.
 
-    Returns `(changes, covered_codons)`. `covered_codons` are 0-based reference codon indices
-    inside a reported window, so the caller does not also report a grid-based substitution
-    there and count the same difference twice.
+    Returns `(changes, covered_codons)`. `covered_codons` are the 0-based reference codon
+    indices of every cluster's neighbourhood, changed or not, so the caller does not call a
+    substitution from the grid there: it would count a difference twice, or invent one.
 
     Each cluster of nearby indels is spliced on its own and compared with the reference
     protein over a local window, so two indels in different parts of the gene are two
@@ -928,12 +928,19 @@ def indel_protein_changes(ref_seq: str, row_seq: str, ref_aa: str, indels: list,
 
     # Cluster indels that are close enough for one window to describe both. The same
     # FRAMESHIFT_MIN_SPAN the frame rule uses, so "near" means the same thing in both places.
-    clusters = []
+    # A cluster also stays open while the frame is, and takes in an indel whose window would
+    # meet its own: the frame rule does not count deleted bases, so `31_64del,70_71del` is one
+    # in-frame group 39 columns wide, and splicing its halves separately read each one as a
+    # frameshift.
+    clusters, offset, end = [], 0, 0
     for e in applied:
-        if clusters and e.pos - clusters[-1][-1].pos <= FRAMESHIFT_MIN_SPAN:
+        if clusters and (offset or e.pos - clusters[-1][-1].pos <= FRAMESHIFT_MIN_SPAN
+                         or e.pos // 3 - 1 < end // 3 + 2):
             clusters[-1].append(e)
         else:
             clusters.append([e])
+        offset = (offset + (e.length if e.kind == "ins" else -e.length)) % 3
+        end = max(end, e.pos + (e.length if e.kind == "del" else 0))
 
     changes, covered = [], set()
     n_ref = len(ref_aa)
@@ -952,6 +959,11 @@ def indel_protein_changes(ref_seq: str, row_seq: str, ref_aa: str, indels: list,
         lo = max(0, cluster[0].pos // 3 - 1)
         hi_r = min(n_ref, last // 3 + 2)
         hi_h = max(lo, min(n_h, hi_r + delta))
+        # The whole neighbourhood is accounted for here, the codons trimmed below included:
+        # between two indels the grid is out of frame, so a codon the sample reads as
+        # reference can read as anything there (hog1 `732del,738_739insT`: the sample has
+        # AGT, the grid has TAG, and the table said `S246*`).
+        covered.update(range(lo, hi_r))
 
         while lo < hi_r and lo < hi_h and _aa_same(ref_aa[lo], h_aa[lo]):
             lo += 1
@@ -962,7 +974,6 @@ def indel_protein_changes(ref_seq: str, row_seq: str, ref_aa: str, indels: list,
         ref_win, sam_win = ref_aa[lo:hi_r], h_aa[lo:hi_h]
         if ref_win == sam_win:
             continue
-        covered.update(range(lo, hi_r))
         if not ref_win:
             left = f"{ref_aa[lo - 1]}{lo}" if lo else "0"
             changes.append(f"{left}_{ref_aa[lo]}{lo + 1}ins{sam_win}" if lo < n_ref
@@ -977,6 +988,26 @@ def indel_protein_changes(ref_seq: str, row_seq: str, ref_aa: str, indels: list,
                     else f"{ref_aa[lo]}{lo + 1}_{ref_aa[hi_r - 1]}{hi_r}")
             changes.append(f"{span}delins{sam_win}")
     return changes, covered
+
+
+def protein_changes(ref_seq: str, row_seq: str, ref_aa: str, indels: list,
+                    codon_table: dict = CODON_TABLE_11) -> list:
+    """A haplotype's amino-acid changes, in reference order.
+
+    The indels' own effect comes from the sample's sequence (`indel_protein_changes`);
+    substitutions come from the reference grid everywhere outside the codons that accounts for.
+    """
+    indel_aa, covered = indel_protein_changes(ref_seq, row_seq, ref_aa, indels, codon_table)
+    changes = []
+    h_aa = translate_nt(row_seq, codon_table)
+    for r_idx, (r_a, h_a) in enumerate(zip(ref_aa, h_aa)):
+        if r_idx in covered:
+            continue
+        if h_a != '-' and h_a != r_a and h_a != 'X' and r_a != 'X':
+            changes.append(f"{r_a}{r_idx+1}{h_a}")
+    changes.extend(indel_aa)
+    changes.sort(key=lambda s: int("".join(c for c in s if c.isdigit())[:9] or 0))
+    return changes
 
 
 def find_internal_stops_with_indels(seq: str, ref_len: int, indels: list,
@@ -1792,18 +1823,7 @@ def stream_lexicmap_to_msa(
         if seq == ref_seq and not indels:
             mut_class = "WT"
         elif ref_is_cds:
-            # The indels' own protein effect, from the sample's sequence rather than from
-            # the reference grid, plus the codons it already accounts for.
-            indel_aa, covered_codons = indel_protein_changes(
-                ref_seq, seq, ref_aa, indels, codon_table)
-            h_aa = translate_nt(seq, codon_table)
-            for r_idx, (r_a, h_a) in enumerate(zip(ref_aa, h_aa)):
-                if r_idx in covered_codons:
-                    continue
-                if h_a != '-' and h_a != r_a and h_a != 'X' and r_a != 'X':
-                    aa_muts.append(f"{r_a}{r_idx+1}{h_a}")
-            aa_muts.extend(indel_aa)
-            aa_muts.sort(key=lambda s: int("".join(c for c in s if c.isdigit())[:9] or 0))
+            aa_muts = protein_changes(ref_seq, seq, ref_aa, indels, codon_table)
 
             if indels:
                 # The most severe change. A frameshift only reaches tier 1 under
@@ -2037,8 +2057,7 @@ def add_parser(subparsers):
                    help="Fraction of the reference an accession must cover for the partial "
                         "tier; at most --min-cov [default: 0.50]")
     g.add_argument("--require-full-length", action="store_true",
-                   help="Require every reference position to be covered for a full-length "
-                        "row, instead of --min-cov")
+                   help=f"{shared['--require-full-length']}, instead of --min-cov")
     g.add_argument("--min-pident", type=percentage, default=60.0, metavar="<P>",
                    help="Drop HSPs below this percent identity before tiling "
                         "[default: 60.0]")

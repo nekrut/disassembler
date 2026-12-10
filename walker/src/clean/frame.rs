@@ -161,6 +161,8 @@ pub fn ref_frame(seq: &[u8], code: &GeneticCode, non_coding: bool) -> Result<(bo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Clean,
+    /// Clean by the frame and stop rules, but short of the reference (`--require-full-length`).
+    Partial,
     Frameshift,
     PrematureStops,
 }
@@ -170,6 +172,7 @@ impl Verdict {
     pub fn as_str(self) -> &'static str {
         match self {
             Verdict::Clean => "CLEAN_FULL_LENGTH",
+            Verdict::Partial => "CLEAN_PARTIAL",
             Verdict::Frameshift => "FLAGGED_FRAMESHIFT",
             Verdict::PrematureStops => "FLAGGED_PREMATURE_STOPS",
         }
@@ -190,6 +193,16 @@ pub struct Rules<'a> {
     pub has_term_stop: bool,
     pub max_internal_stops: usize,
     pub allow_frameshifts: bool,
+    pub require_full_length: bool,
+}
+
+/// Whether a row covers every reference position with a base or a trusted deletion: the
+/// tiler's 100% coverage.
+pub fn covers_reference(row: &[u8], indels: &[Indel]) -> bool {
+    let bases = row.iter().filter(|b| **b != b'-').count();
+    let deleted: usize =
+        indels.iter().filter(|e| e.kind == IndelKind::Del && !e.edge).map(|e| e.len as usize).sum();
+    bases + deleted >= row.len()
 }
 
 /// The two rules for one reference-grid row and its indels. Frame is judged before stops.
@@ -201,12 +214,15 @@ pub fn judge(row: &[u8], indels: &[Indel], ref_len: usize, rules: &Rules) -> Jud
         Vec::new()
     };
     let frame_ok = !rules.is_cds || shifted.is_empty() || rules.allow_frameshifts;
+    // Length is judged last, as the tiler does: a short row that also breaks a rule is flagged.
     let verdict = if !frame_ok {
         Verdict::Frameshift
-    } else if stop_codons.len() <= rules.max_internal_stops {
-        Verdict::Clean
-    } else {
+    } else if stop_codons.len() > rules.max_internal_stops {
         Verdict::PrematureStops
+    } else if rules.require_full_length && !covers_reference(row, indels) {
+        Verdict::Partial
+    } else {
+        Verdict::Clean
     };
     Judgement { in_frame, shifted, stop_codons, verdict }
 }

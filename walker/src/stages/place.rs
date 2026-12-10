@@ -29,6 +29,7 @@ pub fn run(
         has_term_stop: grid.has_term_stop,
         max_internal_stops: cfg.max_internal_stops,
         allow_frameshifts: cfg.allow_frameshifts,
+        require_full_length: cfg.require_full_length,
     };
     let judged = clean::judge(&placed.row, &placed.indels, grid.seq.len(), &rules);
     let qc = clean::codon_qc(&placed.row, &placed.indels);

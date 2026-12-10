@@ -120,9 +120,9 @@ impl fmt::Display for Error {
             Error::NothingReconstructed { total, errors: 0 } => write!(
                 f,
                 "0/{total} accessions are in the alignment, and none errored: nothing was \
-                 found, or what was found was flagged or unplaced (see the log above, or ask \
-                 for --accession-table). Pass --allow-empty if an empty alignment is \
-                 acceptable here"
+                 found, or what was found was flagged, unplaced or short of full length (see \
+                 the log above, or ask for --accession-table). Pass --allow-empty if an empty \
+                 alignment is acceptable here"
             ),
             Error::NothingReconstructed { total, errors } => write!(
                 f,

@@ -63,6 +63,7 @@ output over an input, is a usage error.
 | `--non-coding` | off | the reference is not a CDS: no frame rule and no stop rule. A length that is not a multiple of 3 implies it |
 | `--max-internal-stops <N>` | `0` | premature stops a row may carry and still be in the alignment |
 | `--allow-frameshifts` | off | keep a row whose reading frame stays shifted for 30 bases or more, instead of flagging it |
+| `--require-full-length` | off | require every reference position to be covered, by a base or a trusted deletion, for a full-length row. A row short of that is `CLEAN_PARTIAL` and is left out of the alignment (see [The clean rules](walker.md#the-clean-rules)) |
 
 ### Anchoring, fetching and walking
 
@@ -204,7 +205,7 @@ comma-separated and reads `None` when empty; a cell that does not apply is empty
 |---|---|
 | `accession` | the accession |
 | `outcome` | how the walk ended: `success`, `unplaced` or one of the negatives and `error` under [Exit status](#exit-status) |
-| `status` | the clean verdict of a placed row: `CLEAN_FULL_LENGTH`, `FLAGGED_FRAMESHIFT` or `FLAGGED_PREMATURE_STOPS` |
+| `status` | the clean verdict of a placed row: `CLEAN_FULL_LENGTH`, `FLAGGED_FRAMESHIFT` or `FLAGGED_PREMATURE_STOPS`, and under `--require-full-length` also `CLEAN_PARTIAL` |
 | `haplotype_id` | the alignment row a clean accession joined. Empty under `--no-merge`, where no row is numbered; `disassembler merge --accession-table` gives the final one |
 | `anchor` | the reference the primary was reconstructed against |
 | `length` | the primary's length |
@@ -288,6 +289,7 @@ the walker.
   success.
 - `discards.accessions` puts every accession that is not in the alignment in exactly one
   reason, `unplaced`, `flagged_frameshift` and `flagged_premature_stops` among them.
+  `clean_partial` is the rows `--require-full-length` left out, and 0 without that flag.
   `discards.alleles` counts why alternative alleles were rejected, and
   `discards.minority_sites` why a fork on the published route still carries the rarer allele.
 - `cohort` carries the clean count, the distinct haplotypes, the wild-type count and fraction,
@@ -295,6 +297,12 @@ the walker.
   bias-uncorrected accessions. Under `--no-merge` the two numbers only a collapse knows,
   `clean_unique_haplotypes` and `shannon_entropy_bits`, are `null`; the summary
   `disassembler merge` writes has them for the whole cohort.
+- `cohort.full_coverage_rows`, `clean_unique_haplotypes_full_coverage` and
+  `shannon_entropy_bits_full_coverage` are the clean count, the distinct haplotypes and the
+  entropy over the haplotypes that cover the whole reference. A row that stops short of an
+  end is a haplotype of its own, so the plain figures rise with fragmentation and these do
+  not. Under `--require-full-length` the two sets are equal; under `--no-merge` they are
+  `null`.
 
 ### bubbles.json
 
@@ -381,7 +389,7 @@ exit code above zero:
 | exit | when |
 |---|---|
 | `0` | no accession errored, and either the alignment holds at least one row or `--allow-empty` is set |
-| `1` | the alignment is empty: nothing was found, or what was found was flagged or unplaced, and `--allow-empty` is not set; or some accessions found nothing and the rest errored. Also an input that could not be read, a refused reference, or an I/O error |
+| `1` | the alignment is empty: nothing was found, or what was found was flagged, unplaced or short of full length, and `--allow-empty` is not set; or some accessions found nothing and the rest errored. Also an input that could not be read, a refused reference, or an I/O error |
 | `2` | the command line could not be understood |
 | `3` | every accession errored. The run did not work, so `--allow-empty` does not apply |
 | `4` | the alignment was written with at least one row, and at least one accession errored |

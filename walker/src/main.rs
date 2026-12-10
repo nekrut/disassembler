@@ -117,6 +117,9 @@ ALIGNMENT AND CLEAN RULES:
                                   [default: 0]
         --allow-frameshifts       Keep a row whose reading frame stays shifted for 30 bases or
                                   more, instead of flagging it
+        --require-full-length     Require every reference position to be covered for a
+                                  full-length row: a row short of that is CLEAN_PARTIAL and is
+                                  left out of the alignment
 
 TUNING:
     -k, --k <N>                   Anchor k-mer size, 1 to 32 [default: 21]
@@ -620,6 +623,10 @@ fn parse_args(argv: &[String]) -> error::Result<Args> {
             "--allow-frameshifts" => {
                 c.switch()?;
                 args.cfg.allow_frameshifts = true;
+            }
+            "--require-full-length" => {
+                c.switch()?;
+                args.cfg.require_full_length = true;
             }
             "-k" | "--k" => args.cfg.k = c.parsed()?,
             "--hops" => args.cfg.hops = c.parsed()?,
@@ -1531,19 +1538,27 @@ fn real_main(mut args: Args) -> error::Result<()> {
     }
     journal.discard();
 
+    let partial = summary.results.iter().filter(|r| io::msa::is_partial(r)).count();
     let flagged = summary
         .results
         .iter()
         .filter(|r| r.outcome == types::Outcome::Success && r.grid.is_some())
         .count()
-        - n_clean;
+        - n_clean
+        - partial;
+    // Said only when the rule is on, so the line is unchanged without it.
+    let short = if args.cfg.require_full_length {
+        format!("{partial} short of full length, ")
+    } else {
+        String::new()
+    };
     let held = match &collapsed {
         Some(c) => format!("as {} haplotype(s)", c.haps.len()),
         None => "uncollapsed (--no-merge)".to_string(),
     };
     crate::outln!(
         "[logan-walker] {}/{} accessions reconstructed; {} in the alignment {held}, \
-         {} flagged, {} unplaced",
+         {short}{} flagged, {} unplaced",
         summary.results.iter().filter(|r| r.haplotype.is_some()).count(),
         summary.total,
         n_clean,
@@ -1804,6 +1819,8 @@ mod flag_tests {
         assert!(a.cfg.allow_frameshift_alts && !a.cfg.allow_frameshifts);
         let a = args(&["--allow-frameshifts"]).unwrap();
         assert!(a.cfg.allow_frameshifts && !a.cfg.allow_frameshift_alts);
+        assert!(!a.cfg.require_full_length && args(&["--require-full-length"]).unwrap().cfg.require_full_length);
+        assert!(args(&["--require-full-length=yes"]).is_err());
 
         let a = args(&["--genetic-code", "4", "--non-coding", "--max-internal-stops", "2",
                        "--align-aa", "--grid-ref", "wuhan", "--vcf-dir", "v"]).unwrap();

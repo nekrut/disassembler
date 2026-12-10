@@ -40,6 +40,11 @@ pub fn clean_row(r: &AccessionResult) -> Option<&GridPlacement> {
     }
 }
 
+/// A row `--require-full-length` kept out of the alignment for stopping short.
+pub fn is_partial(r: &AccessionResult) -> bool {
+    r.outcome == Outcome::Success && r.grid.as_ref().is_some_and(|g| g.verdict == Verdict::Partial)
+}
+
 fn trusted(g: &GridPlacement) -> Vec<String> {
     g.indels.iter().filter(|e| !e.edge).map(|e| e.notation()).collect()
 }
@@ -88,15 +93,17 @@ pub fn collapse(results: &[AccessionResult]) -> Collapsed {
 impl Collapsed {
     pub fn stats(&self, results: &[AccessionResult], grid: &GridRef) -> CleanStats {
         let is_wt = |h: &Hap| h.indels.is_empty() && results[h.first].grid.as_ref().unwrap().row == grid.seq;
-        let total = self.n_clean as f64;
-        let entropy_bits = self
+        // A row that stops short of an end is a haplotype of its own, so the plain figures
+        // rise with fragmentation. These count only the haplotypes that reach both ends.
+        let full: Vec<usize> = self
             .haps
             .iter()
-            .map(|h| h.count as f64 / total)
-            .filter(|p| *p > 0.0)
-            .map(|p| -p * p.log2())
-            .sum::<f64>()
-            .abs(); // one haplotype sums to -0.0, which would be printed with its sign
+            .filter(|h| {
+                let g = results[h.first].grid.as_ref().unwrap();
+                crate::clean::covers_reference(&g.row, &g.indels)
+            })
+            .map(|h| h.count)
+            .collect();
         CleanStats {
             clean: self.n_clean,
             unique_haplotypes: Some(self.haps.len()),
@@ -106,9 +113,26 @@ impl Collapsed {
                 .filter_map(clean_row)
                 .filter(|g| g.indels.iter().any(|e| !e.edge))
                 .count(),
-            entropy_bits: Some(if self.n_clean == 0 { 0.0 } else { entropy_bits }),
+            entropy_bits: Some(entropy(self.haps.iter().map(|h| h.count))),
+            full_coverage_rows: Some(full.iter().sum()),
+            unique_haplotypes_full_coverage: Some(full.len()),
+            entropy_bits_full_coverage: Some(entropy(full.iter().copied())),
         }
     }
+}
+
+/// Shannon entropy, in bits, of a distribution given as counts. Nothing counted is 0.
+fn entropy(counts: impl Iterator<Item = usize> + Clone) -> f64 {
+    let total = counts.clone().sum::<usize>() as f64;
+    if total == 0.0 {
+        return 0.0;
+    }
+    counts
+        .map(|c| c as f64 / total)
+        .filter(|p| *p > 0.0)
+        .map(|p| -p * p.log2())
+        .sum::<f64>()
+        .abs() // one haplotype sums to -0.0, which would be printed with its sign
 }
 
 /// What `Collapsed::stats` reports that needs no collapse, for `--no-merge`.
@@ -121,6 +145,9 @@ pub fn uncollapsed_stats(results: &[AccessionResult], grid: &GridRef) -> CleanSt
         wildtype: rows.iter().filter(|g| !trusted(g) && g.row == grid.seq).count(),
         with_indels: rows.iter().filter(|g| trusted(g)).count(),
         entropy_bits: None,
+        full_coverage_rows: None,
+        unique_haplotypes_full_coverage: None,
+        entropy_bits_full_coverage: None,
     }
 }
 
@@ -193,7 +220,8 @@ pub fn write_flagged(summary: &Summary, path: &Path) -> Result<()> {
         for r in &summary.results {
             let (Outcome::Success, Some(g)) = (&r.outcome, &r.grid) else { continue };
             let flag = match g.verdict {
-                Verdict::Clean => continue,
+                // A partial row broke no rule; the accession table names it.
+                Verdict::Clean | Verdict::Partial => continue,
                 Verdict::Frameshift => "FRAMESHIFT".to_string(),
                 Verdict::PrematureStops => {
                     let codons: Vec<String> = g.stop_codons.iter().map(|s| s.to_string()).collect();
@@ -232,9 +260,13 @@ mod tests {
     }
 
     fn result(i: usize, acc: &str, primary: &[u8], g: &GridRef) -> AccessionResult {
+        result_under(&Config::default(), i, acc, primary, g)
+    }
+
+    fn result_under(cfg: &Config, i: usize, acc: &str, primary: &[u8], g: &GridRef) -> AccessionResult {
         let mut r = AccessionResult::empty(i, acc.into(), Outcome::Success, None);
         let h = place::tests::hap(primary);
-        r.grid = Some(place::run(&Config::default(), g, 0, &h, &[], acc).unwrap());
+        r.grid = Some(place::run(cfg, g, 0, &h, &[], acc).unwrap());
         r.haplotype = Some(h);
         r
     }
@@ -255,6 +287,47 @@ mod tests {
         let results = vec![result(0, "SRRWT", REF, &g)];
         let bits = collapse(&results).stats(&results, &g).entropy_bits.unwrap();
         assert_eq!(format!("{bits:.4}"), "0.0000");
+    }
+
+    /// Five accessions, two sequences: the wild type four times, twice cut short, and one
+    /// substitution. A cut row is a haplotype of its own until full length is required.
+    #[test]
+    fn rows_short_of_the_reference_are_counted_apart_and_kept_out_on_request() {
+        let g = grid();
+        let cohort = |cfg: &Config| -> Vec<AccessionResult> {
+            let s = sub(10);
+            [("SRRWT1", REF), ("SRRHEAD", &REF[6..]), ("SRRWT2", REF), ("SRRTAIL", &REF[..54]), ("SRRSUB", &s[..])]
+                .iter()
+                .enumerate()
+                .map(|(i, (acc, seq))| result_under(cfg, i, acc, seq, &g))
+                .collect()
+        };
+
+        let results = cohort(&Config::default());
+        let head = results[1].grid.as_ref().unwrap();
+        assert_eq!((head.span, &head.row[..6]), ((6, 63), &b"------"[..]));
+        assert!(results.iter().all(|r| clean_row(r).is_some()) && !results.iter().any(is_partial));
+        let c = collapse(&results);
+        let st = c.stats(&results, &g);
+        assert_eq!((st.clean, st.unique_haplotypes, st.wildtype), (5, Some(4), 2));
+        assert_eq!((st.full_coverage_rows, st.unique_haplotypes_full_coverage), (Some(3), Some(2)));
+        assert_eq!(format!("{:.4}", st.entropy_bits.unwrap()), "1.9219");
+        assert_eq!(format!("{:.4}", st.entropy_bits_full_coverage.unwrap()), "0.9183");
+        let un = uncollapsed_stats(&results, &g);
+        assert_eq!((un.full_coverage_rows, un.unique_haplotypes_full_coverage), (None, None));
+        assert!(un.entropy_bits_full_coverage.is_none());
+
+        let strict = Config { require_full_length: true, ..Config::default() };
+        let results = cohort(&strict);
+        let partial: Vec<&str> = results.iter().filter(|r| is_partial(r)).map(|r| &*r.accession).collect();
+        assert_eq!(partial, ["SRRHEAD", "SRRTAIL"]);
+        assert_eq!(results[1].grid.as_ref().unwrap().verdict.as_str(), "CLEAN_PARTIAL");
+        let c = collapse(&results);
+        let st = c.stats(&results, &g);
+        assert_eq!((st.clean, st.unique_haplotypes, st.wildtype), (3, Some(2), 2));
+        assert_eq!((st.full_coverage_rows, st.unique_haplotypes_full_coverage), (Some(3), Some(2)));
+        assert_eq!(st.entropy_bits.map(|b| format!("{b:.4}")), st.entropy_bits_full_coverage.map(|b| format!("{b:.4}")));
+        assert_eq!(c.rank_of[1], None, "a partial row has no haplotype");
     }
 
     #[test]

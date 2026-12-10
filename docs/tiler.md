@@ -148,7 +148,9 @@ as `qcovHSP >= 80%`, even though together they cover all of it.
    Amino-acid changes are read from the sample's own sequence, not from the reference grid, so
    a trusted in-frame indel is described: `P11del`, `K10_P11insA`, `R101_E105delinsKRVQQ`.
    Each cluster of nearby indels is described on its own, so two indels in different parts of
-   the gene are two changes rather than one long `delins`. 3' shifting in a repeat is not
+   the gene are two changes rather than one long `delins`. Indels that restore the frame only
+   together are one cluster, and so is everything between them: a codon there is read in the
+   sample's frame, never the grid's. 3' shifting in a repeat is not
    applied, so a call inside a homopolymer can differ from what another tool prints. An `N` or
    other ambiguity code is missing information rather than a change and is not reported as
    one.
@@ -160,7 +162,8 @@ as `qcovHSP >= 80%`, even though together they cover all of it.
    `clean_unique_haplotypes`, `shannon_entropy_bits` and `wildtype_fraction` therefore measure
    assembly fragmentation as well as sequence diversity, and track sequencing depth. The
    summary carries coverage-independent figures beside them (the `*_full_coverage` and
-   `*_folded` fields [below](#the-summary)).
+   `*_folded` fields [below](#the-summary)). `walk` has the same flag and the same
+   `*_full_coverage` fields, so a strict cohort can be defined the same way on both routes.
 
    **`--no-merge` skips this step.** The tier 1 rows are written to `-o` as they stream, one
    per accession, and nothing is collapsed, counted or catalogued, so memory no longer grows

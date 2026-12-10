@@ -13,6 +13,8 @@ Tests:
 import gzip
 import os
 import json
+import random
+import re
 import sys
 import unittest
 import tempfile
@@ -2023,6 +2025,113 @@ class TestIndelProteinChanges(unittest.TestCase):
         self.assertEqual(rec["mutation_class"], "InFrameIndel")
         self.assertEqual(rec["aa_mutations"], "P11del", "was NA, with num_aa_muts 0")
         self.assertEqual(rec["num_aa_muts"], "1")
+
+    # Between the two indels of a compensating pair the reference grid is out of frame. Only
+    # the codons of the reported window were kept from the grid pass, so a codon the sample
+    # reads as reference could be called from the grid as anything: C. auris hog1 SRR2131144
+    # (`732del,738_739insT`, no stop in the sample) was listed as `S246*`, class Nonsense.
+    PAIR = [lms.Indel("del", 32, 1, CDS126[32], False), lms.Indel("ins", 37, 1, "G", False)]
+    PAIR_ROW = CDS126[:32] + "-" + CDS126[33:36] + "T" + CDS126[37:]
+
+    @staticmethod
+    def rebuilt(ref_aa, changes):
+        """The reference protein with `changes` applied, right to left."""
+        p = list(ref_aa)
+        for c in sorted(changes, key=lambda c: int(re.search(r"\d+", c).group()),
+                        reverse=True):
+            m = re.fullmatch(r".(\d+)(?:_.(\d+))?(delins|del|ins)?(.*)", c)
+            a = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) else a
+            op, new = m.group(3), m.group(4)
+            if op is None:
+                p[a - 1] = new
+            elif op == "ins":
+                p[a:a] = list(new)
+            else:
+                p[a - 1:b] = list(new)
+        return "".join(p)
+
+    def test_a_codon_between_a_compensating_pair_is_not_read_from_the_grid(self):
+        self.assertEqual(lms.translate_nt(self.PAIR_ROW)[12], "*",
+                         "the grid reads TAA at codon 13, which is what was reported")
+        changes = lms.protein_changes(CDS126, self.PAIR_ROW, self.ref_aa, self.PAIR)
+        self.assertEqual(changes, ["R12V"])
+        protein = self.protein_of(self.PAIR_ROW, self.PAIR)
+        self.assertNotIn("*", protein[:-1])
+        self.assertEqual(self.rebuilt(self.ref_aa, changes), protein)
+
+    def test_the_haplotype_table_does_not_call_a_stop_the_sample_lacks(self):
+        fa = self.dir / "cds126.fasta"
+        fa.write_text(f">cds126\n{CDS126}\n")
+        tsv = self.dir / "pair.tsv"
+        tsv.write_text("sgenome\tpident\tqcovHSP\tqstart\tqend\tqseq\tsseq\n"
+                       f"SRR1\t97.62\t100.00\t1\t126\t{CDS126[:37]}-{CDS126[37:]}"
+                       f"\t{self.PAIR_ROW[:37]}G{self.PAIR_ROW[37:]}\n")
+        prefix = str(self.dir / "pair")
+        tile(ref_path=str(fa), file_path=str(tsv), out_prefix=prefix)
+        rows = (self.dir / "pair.haplotypes.tsv").read_text().splitlines()
+        rec = dict(zip(rows[0].split("\t"), rows[1].split("\t")))
+        self.assertEqual(rec["nt_mutations"], "37G>T,33del,37_38insG")
+        self.assertEqual((rec["aa_mutations"], rec["mutation_class"]),
+                         ("R12V", "InFrameIndel"), "was R12V,E13* and Nonsense")
+
+    def test_an_in_frame_group_wider_than_the_span_is_one_change(self):
+        # The frame rule does not count deleted bases, so this pair is in frame while its two
+        # positions are 39 columns apart. Splicing each half alone read both as frameshifts.
+        group = [lms.Indel("del", 30, 34, CDS126[30:64], False),
+                 lms.Indel("del", 69, 2, CDS126[69:71], False)]
+        self.assertEqual(lms.split_by_frame(group), (group, []))
+        row = CDS126[:30] + "-" * 34 + CDS126[64:69] + "--" + CDS126[71:]
+        changes = lms.protein_changes(CDS126, row, self.ref_aa, group)
+        self.assertEqual(changes, ["P11_E24delinsLI"], "was P11_N23delinsL,E24_T25delinsN")
+        self.assertEqual(self.rebuilt(self.ref_aa, changes), self.protein_of(row, group))
+
+    def test_two_indels_whose_windows_meet_are_one_change(self):
+        # A long deletion brings the next indel within a codon or two in the sample while
+        # their positions stay far apart. Described separately, residue 22 was deleted twice.
+        near = [lms.Indel("del", 28, 33, CDS126[28:61], False),
+                lms.Indel("del", 63, 3, CDS126[63:66], False)]
+        row = CDS126[:28] + "-" * 33 + CDS126[61:63] + "---" + CDS126[66:]
+        changes = lms.protein_changes(CDS126, row, self.ref_aa, near)
+        self.assertEqual(changes, ["P11_F22del"], "was F22del,R12_F22del")
+        self.assertEqual(self.rebuilt(self.ref_aa, changes), self.protein_of(row, near))
+
+    def test_every_description_rebuilds_the_samples_own_protein(self):
+        """Random in-frame indels and substitutions: the changes listed, applied to the
+        reference protein, give the protein of the sample's own sequence."""
+        from Bio.Seq import Seq
+        rng = random.Random(20261209)
+        ref = None
+        while ref is None or "*" in str(Seq(ref).translate(table=11))[:-1]:
+            ref = "ATG" + "".join(rng.choice("ACGT") for _ in range(297)) + "TAA"
+        ref_aa, n = lms.translate_nt(ref), len(ref)
+        steps = ([3], [6], [-3], [-9], [-33], [+1, -1], [-1, +1], [+2, -2], [-2, +2],
+                 [-1, -2], [-1, -1, -1], [+1, +1, +1], [-34, -2], [+1, -4])
+        tested = 0
+        while tested < 600:
+            row, indels, pos = list(ref), [], rng.randrange(3, 12)
+            while pos < n - 60:
+                for st in rng.choice(steps):
+                    if st < 0:
+                        indels.append(lms.Indel("del", pos, -st, ref[pos:pos - st], False))
+                        row[pos:pos - st] = "-" * -st
+                        pos -= st
+                    else:
+                        bases = "".join(rng.choice("ACGT") for _ in range(st))
+                        indels.append(lms.Indel("ins", pos, st, bases, False))
+                    pos += rng.randrange(1, 12)
+                pos += rng.randrange(0, 70)
+            for i in range(n - 3):
+                if row[i] != "-" and rng.random() < 0.06:
+                    row[i] = rng.choice("ACGT")
+            row = "".join(row)
+            if not indels or lms.split_by_frame(indels)[1]:
+                continue
+            tested += 1
+            changes = lms.protein_changes(ref, row, ref_aa, indels)
+            sample, _s, _p = lms.apply_indels(row, n, indels)
+            self.assertEqual(self.rebuilt(ref_aa, changes), str(Seq(sample).translate(table=11)),
+                             f"{[e.notation() for e in indels]} gave {changes}")
 
 
 class TestNoMerge(unittest.TestCase):

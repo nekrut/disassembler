@@ -123,6 +123,7 @@ fn every_shared_case() {
             has_term_stop: has_term,
             max_internal_stops: c["max_internal_stops"].parse().unwrap(),
             allow_frameshifts: c["allow_frameshifts"] == "1",
+            require_full_length: false,
         };
         let j = judge(row, &indels, reference.len(), &rules);
         assert_eq!(notations(&j.in_frame), listed(&c["exp_in_frame"]), "{id}: in frame");
@@ -131,6 +132,60 @@ fn every_shared_case() {
         assert_eq!(stops, listed(&c["exp_stop_codons"]), "{id}: stops");
         assert_eq!(j.verdict.as_str(), c["exp_verdict"], "{id}: verdict");
     }
+}
+
+/// `--require-full-length`: covered means a base or a trusted deletion at every position,
+/// and it is judged after the frame and the stops.
+#[test]
+fn a_row_short_of_the_reference_is_partial_only_when_full_length_is_required() {
+    let code = GeneticCode::by_id(11).unwrap();
+    let reference = b"ATGGCTGAAAAACTGGGTACCTTCCAGGATATCCGTGTGGCTGAAAAACTGGGTACCTTCTAA";
+    let verdict = |row: &[u8], indels: &[Indel], is_cds: bool, strict: bool| {
+        let rules = Rules {
+            code: &code,
+            is_cds,
+            has_term_stop: is_cds,
+            max_internal_stops: 0,
+            allow_frameshifts: false,
+            require_full_length: strict,
+        };
+        judge(row, indels, reference.len(), &rules).verdict
+    };
+    let both = |row: &[u8], indels: &[Indel]| (verdict(row, indels, true, false), verdict(row, indels, true, true));
+    let cut = |from: usize, to: usize| -> Vec<u8> {
+        let mut row = reference.to_vec();
+        row[from..to].fill(b'-');
+        row
+    };
+    use Verdict::{Clean, Frameshift, Partial, PrematureStops};
+
+    assert_eq!(both(reference, &[]), (Clean, Clean));
+    assert_eq!(both(&cut(0, 6), &[]), (Clean, Partial), "the head is missing");
+    assert_eq!(both(&cut(57, 63), &[]), (Clean, Partial), "the tail is missing");
+    assert_eq!(both(&cut(62, 63), &[]), (Clean, Partial), "one base is enough");
+
+    // A trusted deletion is the sample's own sequence; an edge one is not known to be.
+    let mut del = indel(IndelKind::Del, 30, 3);
+    assert_eq!(both(&cut(30, 33), std::slice::from_ref(&del)), (Clean, Clean));
+    del.edge = true;
+    assert_eq!(both(&cut(30, 33), std::slice::from_ref(&del)), (Clean, Partial));
+    assert!(covers_reference(&cut(30, 36), &[indel(IndelKind::Del, 30, 6)]));
+    assert!(!covers_reference(&cut(30, 36), &[indel(IndelKind::Del, 30, 3)]), "three dashes are unexplained");
+    // An insertion covers nothing.
+    assert!(!covers_reference(&cut(0, 3), &[indel(IndelKind::Ins, 30, 3)]));
+
+    // A short row that breaks a rule is flagged for the rule.
+    let mut shifted = cut(57, 63);
+    shifted[12] = b'-';
+    assert_eq!(both(&shifted, &[indel(IndelKind::Del, 12, 1)]), (Frameshift, Frameshift));
+    let mut stopped = cut(57, 63);
+    stopped[3..6].copy_from_slice(b"TAA");
+    assert_eq!(both(&stopped, &[]), (PrematureStops, PrematureStops));
+
+    // Length is not a coding rule.
+    assert_eq!(verdict(&cut(0, 6), &[], false, true), Partial);
+    assert_eq!(verdict(reference, &[], false, true), Clean);
+    assert_eq!(Partial.as_str(), "CLEAN_PARTIAL");
 }
 
 fn indel(kind: IndelKind, pos: u32, len: u32) -> Indel {

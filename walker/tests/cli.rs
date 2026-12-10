@@ -2739,6 +2739,109 @@ fn flagged_rows_stay_out_of_the_alignment_until_their_rule_is_waived() {
     }
 }
 
+/// A gene its graph cuts short is a row with dashes at an end, and so a haplotype of its own.
+/// `--require-full-length` keeps it out; the summary counts it apart either way.
+#[test]
+fn rows_short_of_the_reference_leave_the_alignment_when_full_length_is_required() {
+    let r = cds(100);
+    let f = Fixture::samples(
+        "full-length",
+        &[("gene", &r)],
+        &[
+            ("SRRWT1", &r),
+            ("SRRTAIL", &r[..282]),
+            ("SRRHEAD", &r[15..]),
+            ("SRRDEL", &without(&r, 150, 9)),
+            ("SRRWT2", &r),
+            ("SRRCUTSHIFT", &without(&r[..282], 150, 1)),
+        ],
+    );
+    let statuses = |f: &Fixture| -> Vec<String> { f.table().iter().map(|r| r["status"].clone()).collect() };
+    let heads = |text: &str| -> Vec<String> {
+        records(text).iter().map(|(h, _)| h.split(" freq=").next().unwrap().to_string()).collect()
+    };
+    let stdout = |f: &Fixture, extra: &[&str]| -> String {
+        let out = f.cmd_ga("ga_align", "cache", extra).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Without it: every cut row is in the alignment, alone in its haplotype.
+    let said = stdout(&f, &[]);
+    assert!(said.contains("5 in the alignment as 4 haplotype(s), 1 flagged, 0 unplaced"), "{said}");
+    assert_eq!(
+        statuses(&f),
+        ["CLEAN_FULL_LENGTH", "CLEAN_FULL_LENGTH", "CLEAN_FULL_LENGTH", "CLEAN_FULL_LENGTH",
+         "CLEAN_FULL_LENGTH", "FLAGGED_FRAMESHIFT"]
+    );
+    assert_eq!(
+        heads(&f.read("aln.fasta")),
+        ["REFERENCE_gene len=300 count=5 type=reference", "haplotype_00001 count=2",
+         "haplotype_00002 count=1", "haplotype_00003 count=1", "haplotype_00004 count=1"]
+    );
+    let summary = f.summary();
+    for needle in ["\"require_full_length\": false,", "\"clean_partial\": 0,", "\"clean\": 5,",
+                   "\"clean_unique_haplotypes\": 4,", "\"full_coverage_rows\": 3,",
+                   "\"clean_unique_haplotypes_full_coverage\": 2,",
+                   "\"shannon_entropy_bits_full_coverage\": 0.9183,"] {
+        assert!(summary.contains(needle), "{needle}\n{summary}");
+    }
+
+    // With it: the two cut rows are named and left out. The deletion is the sample's own
+    // sequence, and the cut row that is also shifted is still flagged for its frame.
+    let said = stdout(&f, &["--require-full-length"]);
+    assert!(
+        said.contains("3 in the alignment as 2 haplotype(s), 2 short of full length, 1 flagged, 0 unplaced"),
+        "{said}"
+    );
+    assert_eq!(
+        statuses(&f),
+        ["CLEAN_FULL_LENGTH", "CLEAN_PARTIAL", "CLEAN_PARTIAL", "CLEAN_FULL_LENGTH",
+         "CLEAN_FULL_LENGTH", "FLAGGED_FRAMESHIFT"]
+    );
+    let aln = f.read("aln.fasta");
+    assert_eq!(
+        heads(&aln),
+        ["REFERENCE_gene len=300 count=3 type=reference", "haplotype_00001 count=2",
+         "haplotype_00002 count=1"]
+    );
+    assert!(records(&aln)[2].0.ends_with(" indels=151_159del"), "{aln}");
+    let rows = records(&f.read("aln.accessions.fasta"));
+    let ids: Vec<&str> = rows.iter().map(|(h, _)| h.split(' ').next().unwrap()).collect();
+    assert_eq!(ids, ["REFERENCE_gene", "SRRWT1", "SRRDEL", "SRRWT2"]);
+    let flagged = records(&f.read("aln.flagged.fasta"));
+    assert!(flagged.len() == 1 && flagged[0].0.starts_with("SRRCUTSHIFT "), "{flagged:?}");
+    let tail = f.row("SRRTAIL");
+    assert_eq!(
+        (tail["outcome"].as_str(), tail["haplotype_id"].as_str(), tail["grid_cov"].as_str()),
+        ("success", "", "0.9400"),
+        "{tail:?}"
+    );
+    assert_eq!(f.row("SRRHEAD")["grid_cov"], "0.9500");
+    assert_eq!(f.read("r.fasta").matches("_primary").count(), 6, "every primary is still reconstructed");
+    let summary = f.summary();
+    for needle in ["\"require_full_length\": true,", "\"clean_partial\": 2,", "\"flagged_frameshift\": 1,",
+                   "\"n_ok\": 3", "\"status\": \"partial\"", "\"clean\": 3,",
+                   "\"clean_unique_haplotypes\": 2,", "\"full_coverage_rows\": 3,",
+                   "\"clean_unique_haplotypes_full_coverage\": 2,"] {
+        assert!(summary.contains(needle), "{needle}\n{summary}");
+    }
+
+    // Uncollapsed, -o holds the same three rows.
+    let per_accession = f.read("aln.accessions.fasta");
+    stdout(&f, &["--require-full-length", "--no-merge"]);
+    assert_eq!(f.read("aln.fasta"), per_accession);
+
+    // A cohort of nothing but cut rows is an empty alignment.
+    std::fs::write(f.dir.join("accs.txt"), "SRRTAIL\nSRRHEAD\n").unwrap();
+    let (code, err) = f.run(&["--require-full-length"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("0/2 accessions are in the alignment") && err.contains("short of full length"), "{err}");
+    assert_eq!(f.read("aln.fasta"), format!(">REFERENCE_gene len=300 count=0 type=reference\n{r}\n"));
+    assert_eq!(f.run(&["--require-full-length", "--allow-empty"]).0, 0);
+    assert_eq!(f.run(&[]).0, 0, "and both rows are back without it");
+}
+
 /// The run is judged on its one default output: an alignment with no rows is exit 1.
 #[test]
 fn an_alignment_emptied_by_the_clean_rules_is_exit_1_unless_allowed() {

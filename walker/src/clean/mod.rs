@@ -13,7 +13,7 @@ pub mod tables_generated;
 mod tests;
 
 pub use codon::GeneticCode;
-pub use frame::{judge, ref_frame, Rules, Verdict, FRAMESHIFT_MIN_SPAN};
+pub use frame::{covers_reference, judge, ref_frame, Rules, Verdict, FRAMESHIFT_MIN_SPAN};
 pub use qc::{codon_qc, CodonQc};
 
 use crate::types::{Indel, IndelKind};

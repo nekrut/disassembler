@@ -91,6 +91,9 @@ And the rows that were reconstructed, placed and then kept out by the clean rule
 - `FLAGGED_PREMATURE_STOPS`: more premature stops than `--max-internal-stops` (default 0).
   Check `--genetic-code` first if the organism reads a stop codon as an amino acid: the
   default is 11, and TGA is Trp in code 4 and in the mitochondrial codes.
+- `CLEAN_PARTIAL`: the run was given `--require-full-length` and the row does not cover the
+  whole reference. It broke no rule, so it is not in `--flagged`; its sequence is in
+  `--reconstructed`.
 
 `tile` adds its own tiers (partial coverage, low-coverage fragments, mixed HSPs), described in
 [`tiler.md`](tiler.md).
@@ -160,6 +163,11 @@ killed run leaves nothing half-written under a name you asked for.
 - **A codon in a `walk` row holds one or two `-`.** The nucleotide placement put a gap inside
   it. The accession table's `split_codons` lists them, and `--align-aa` places gaps by codon.
   At the very end of a row it is usually a primary a base or two short of the reference.
+- **Many haplotypes are carried by one accession each, and differ only in where their `-`
+  are.** A row that stops short of an end of the gene is a haplotype of its own. Compare
+  `clean_unique_haplotypes` with `clean_unique_haplotypes_full_coverage` in the summary; if
+  they differ, `--require-full-length` on `walk` or `tile` keeps the short rows out. See
+  [`walker.md`](walker.md#collapsing).
 - **SNV positions moved against a 0.1.x multi-reference run.** They are on the grid
   reference now, for every accession, where 0.1.x used each accession's own winning
   reference. The `anchor` column says which reference that was.

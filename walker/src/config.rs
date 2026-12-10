@@ -181,6 +181,8 @@ pub struct Config {
     /// Let a frameshifted primary into the alignment instead of flagging it. Not
     /// `allow_frameshift_alts`, which is about alternative alleles.
     pub allow_frameshifts: bool,
+    /// Keep a row that stops short of the reference out of the alignment, as `CLEAN_PARTIAL`.
+    pub require_full_length: bool,
     /// Decide gaps by aligning translations (`--align-aa`).
     pub align_aa: bool,
     /// The reference whose coordinates the alignment uses; the first one when `None`.
@@ -715,6 +717,7 @@ impl Default for Config {
             non_coding: false,
             max_internal_stops: 0,
             allow_frameshifts: false,
+            require_full_length: false,
             align_aa: false,
             grid_ref: None,
             rescue_minority: false,

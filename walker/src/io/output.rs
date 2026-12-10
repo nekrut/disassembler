@@ -513,12 +513,26 @@ pub struct CleanStats {
     pub with_indels: usize,
     /// `None` under `--no-merge`.
     pub entropy_bits: Option<f64>,
+    /// The same three over the haplotypes that reach both ends of the reference. `None`
+    /// under `--no-merge`.
+    pub full_coverage_rows: Option<usize>,
+    pub unique_haplotypes_full_coverage: Option<usize>,
+    pub entropy_bits_full_coverage: Option<f64>,
 }
 
 impl CleanStats {
     /// No alignment at all: `--fetch-only`.
     pub fn empty() -> Self {
-        CleanStats { clean: 0, unique_haplotypes: Some(0), wildtype: 0, with_indels: 0, entropy_bits: Some(0.0) }
+        CleanStats {
+            clean: 0,
+            unique_haplotypes: Some(0),
+            wildtype: 0,
+            with_indels: 0,
+            entropy_bits: Some(0.0),
+            full_coverage_rows: Some(0),
+            unique_haplotypes_full_coverage: Some(0),
+            entropy_bits_full_coverage: Some(0.0),
+        }
     }
 }
 
@@ -667,6 +681,7 @@ fn write_settings(w: &mut impl Write, run: &RunInfo) -> Result<()> {
         ("reference_terminal_stop", grid_bool(|g| g.has_term_stop)),
         ("max_internal_stops", c.max_internal_stops.to_string()),
         ("allow_frameshifts", c.allow_frameshifts.to_string()),
+        ("require_full_length", c.require_full_length.to_string()),
         ("frameshift_min_span", crate::clean::FRAMESHIFT_MIN_SPAN.to_string()),
         ("indel_edge_window", crate::clean::INDEL_EDGE_WINDOW.to_string()),
         ("align", format!("\"{}\"", if c.align_aa { "aa" } else { "nt" })),
@@ -746,7 +761,7 @@ fn write_discards(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()> 
         "    \"accessions\": {{\"never_reached\": {}, \"no_anchors\": {}, \"no_path\": {}, \
          \"no_links\": {}, \"no_logan_data\": {}, \"too_large\": {}, \
          \"subgraph_too_large\": {}, \"unplaced\": {}, \"flagged_frameshift\": {}, \
-         \"flagged_premature_stops\": {}, \"error\": {}}},",
+         \"flagged_premature_stops\": {}, \"clean_partial\": {}, \"error\": {}}},",
         run.n_requested.saturating_sub(s.results.len()),
         count(Outcome::NoAnchors),
         count(Outcome::NoPath),
@@ -757,6 +772,7 @@ fn write_discards(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()> 
         count(Outcome::Unplaced),
         flagged(Verdict::Frameshift),
         flagged(Verdict::PrematureStops),
+        flagged(Verdict::Partial),
         count(Outcome::Failed)
     )?;
     writeln!(
@@ -842,6 +858,17 @@ fn write_cohort(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()> {
         if c.clean > 0 { format!("{:.6}", c.wildtype as f64 / c.clean as f64) } else { "0".into() }
     )?;
     writeln!(w, "    \"shannon_entropy_bits\": {},", or_null(c.entropy_bits.map(|b| format!("{b:.4}"))))?;
+    writeln!(w, "    \"full_coverage_rows\": {},", or_null(c.full_coverage_rows.map(|n| n.to_string())))?;
+    writeln!(
+        w,
+        "    \"clean_unique_haplotypes_full_coverage\": {},",
+        or_null(c.unique_haplotypes_full_coverage.map(|n| n.to_string()))
+    )?;
+    writeln!(
+        w,
+        "    \"shannon_entropy_bits_full_coverage\": {},",
+        or_null(c.entropy_bits_full_coverage.map(|b| format!("{b:.4}")))
+    )?;
     writeln!(
         w,
         "    \"aligned_aa\": {},",
@@ -1185,7 +1212,10 @@ mod tests {
         for needle in ["\"grid\": \"gene\"", "\"outputs\": [\"alignment\"]", "\"n_ok\": 3",
                        "\"clean\": 3", "\"wildtype_count\": 3", "\"reference_is_cds\": true",
                        "\"align\": \"nt\"", "\"place\": ", "\"merge\": true\n",
-                       "\"clean_unique_haplotypes\": 1,", "\"shannon_entropy_bits\": 0.0000,"] {
+                       "\"clean_unique_haplotypes\": 1,", "\"shannon_entropy_bits\": 0.0000,",
+                       "\"require_full_length\": false,", "\"clean_partial\": 0,",
+                       "\"full_coverage_rows\": 3,", "\"clean_unique_haplotypes_full_coverage\": 1,",
+                       "\"shannon_entropy_bits_full_coverage\": 0.0000,"] {
             assert!(text.contains(needle), "{needle}\n{text}");
         }
         // A hundred times the accessions, the same size to within the digits of the counts.
@@ -1217,7 +1247,9 @@ mod tests {
         let (was, text) = (std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap());
         for needle in ["\"merge\": false\n", "\"clean\": 3,", "\"clean_unique_haplotypes\": null,",
                        "\"wildtype_count\": 2,", "\"wildtype_fraction\": 0.666667,",
-                       "\"shannon_entropy_bits\": null,", "\"n_ok\": 3"] {
+                       "\"shannon_entropy_bits\": null,", "\"n_ok\": 3",
+                       "\"full_coverage_rows\": null,", "\"clean_unique_haplotypes_full_coverage\": null,",
+                       "\"shannon_entropy_bits_full_coverage\": null,"] {
             assert!(text.contains(needle), "{needle}\n{text}");
         }
         assert!(was.contains("\"clean_unique_haplotypes\": 2,") && was.contains("\"wildtype_count\": 2,"), "{was}");

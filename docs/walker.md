@@ -192,6 +192,7 @@ second implementation that is held to the same answers by a shared set of cases
 | status | rule |
 |---|---|
 | `CLEAN_FULL_LENGTH` | in frame, and at most `--max-internal-stops` premature stops |
+| `CLEAN_PARTIAL` | passes both rules, but does not cover the whole reference. Only under `--require-full-length` |
 | `FLAGGED_FRAMESHIFT` | the reading frame stays shifted for 30 reference bases or more, or to the end of the gene. Indels that restore the frame sooner are treated as in-frame |
 | `FLAGGED_PREMATURE_STOPS` | in frame, but more than `--max-internal-stops` premature stops. The indels that are not part of a frameshift are applied first, so a stop formed across an indel is found |
 
@@ -210,9 +211,17 @@ second implementation that is held to the same answers by a shared set of cases
   in-frame stop under the selected code is refused, naming the codons. One whose length is not
   a multiple of 3 is treated as non-coding, with a warning. `--non-coding` says so
   deliberately: no frame rule and no stop rule, so every placed row is clean.
-- **Coverage is not one of these rules.** The walker's coverage gate is `--min-cov`, applied
-  to the walk itself: an accession under it is `no_path` and has no row at all. There is no
-  partial tier.
+- **Coverage is a rule only on request.** The walker's coverage gate is `--min-cov`, applied
+  to the walk itself: an accession under it is `no_path` and has no row at all. A row over it
+  can still stop short of an end of the gene, when its graph does, and it carries `-` there.
+  By default that row is clean. `--require-full-length` adds the rule the tiler has under the
+  same name: a row must hold a base, or a trusted deletion, at every reference position. One
+  that does not is `CLEAN_PARTIAL`. It is named in the accession table and counted in the
+  summary (`discards.accessions.clean_partial`), and it is left out of the alignment, of
+  `--per-accession` and of `--flagged`, since it broke no rule. Its sequence is still in
+  `--reconstructed`. Length is judged last, so a short row that is also shifted or stopped is
+  flagged for that. The rule is exact, as the tiler's is: `SRR8209082` against HIV-1 *pol*,
+  one base short of 2,739, is `CLEAN_PARTIAL` under it.
 - **`mixed` is not one of them either.** A primary that crosses two or more two-allele sites
   is counted and marked ([below](#what-the-primary-is)), and stays in the alignment.
 
@@ -243,6 +252,16 @@ the number of accessions carrying it, most common first, ties in input order. A 
 its row plus its trusted indels, so two accessions that differ only by an insertion are two
 haplotypes with identical rows and different headers. The one identical to the reference is
 tagged `tag=WT`. `haplotype_id` in the accession table says which row each accession joined.
+
+**Without `--require-full-length` these counts depend on coverage.** A haplotype is the
+whole row, `-` included, so a gene that its graph cuts 60 bases short is a haplotype of its
+own even when every base it has matches the wild type. More fragmented samples then read as
+more diverse ones. The summary reports the plain figures and, beside them, the same figures
+over the haplotypes that cover the whole reference: `full_coverage_rows`,
+`clean_unique_haplotypes_full_coverage` and `shannon_entropy_bits_full_coverage`. They are
+written in every collapsed run and do not need the flag. When the two sets differ and the
+count of haplotypes is what you are after, run with `--require-full-length`, which makes the
+alignment itself the full-coverage one.
 
 `--per-accession` writes the same alignment before collapsing, one row per clean accession in
 input order:

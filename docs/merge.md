@@ -206,7 +206,8 @@ legitimately look the same.
 
 - **That the runs agree.** The rows were judged clean by the runs that wrote them. `merge`
   cannot see whether those runs shared their clean rules (`--min-cov`,
-  `--max-internal-stops`, `--allow-frameshifts`, the genetic code) or even their engine, and
+  `--require-full-length`, `--max-internal-stops`, `--allow-frameshifts`, the genetic code)
+  or even their engine, and
   the alignment format does not record it. The runs' own summaries do, under `settings`.
 - **A repeated accession in collapsed inputs.** A collapsed alignment names no accessions, so
   the same run counted in two of them cannot be seen.

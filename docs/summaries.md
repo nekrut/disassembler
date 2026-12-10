@@ -207,9 +207,9 @@ does not grow with the run.
 
 A statistic the run did not compute is `null`, with its key kept, so the shape of a tool's
 summary does not depend on its flags. `walk --no-merge` and `tile --no-merge` collapse
-nothing, so the figures that need a collapse are `null` there (`clean_unique_haplotypes` and
-`shannon_entropy_bits` in both, and in `tile` also `top_haplotypes` and the
-coverage-independent fields), and `settings.merge` is `false`. The summary of the `merge` that
+nothing, so the figures that need a collapse are `null` there (`clean_unique_haplotypes`,
+`shannon_entropy_bits` and the full-coverage fields in both, and in `tile` also
+`top_haplotypes` and the folded fields), and `settings.merge` is `false`. The summary of the `merge` that
 collapses those runs carries them for the whole cohort.
 
 ## What is a separate file
@@ -309,7 +309,7 @@ version floors in `src/disassembler/resolve.py` are what do.
 | tool | unit of work | `inputs` adds | `discards` | `cohort` |
 |---|---|---|---|---|
 | `stratify` | one accession of the discovery output | `format` (what the input was recognised as), `records` (the kmindex records or LexicMap queries it held) | `bins.underfilled`; `accessions.not_selected`; `input`: what was dropped while reading | accessions available and selected, the score range, and per bin the requested, available and selected counts |
-| `walk` | one accession | `grid`, `objects` | three groups: `accessions` (eleven outcomes, among them `unplaced`, `flagged_frameshift` and `flagged_premature_stops`), `alleles` (eight reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) | reconstructed and clean counts, distinct haplotypes, wild-type count and fraction, entropy, coverage and identity quantiles, counts of alternatives, bubbles and SNV sites |
+| `walk` | one accession | `grid`, `objects` | three groups: `accessions` (twelve outcomes, among them `unplaced`, `flagged_frameshift`, `flagged_premature_stops` and `clean_partial`, the rows `--require-full-length` left out), `alleles` (eight reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) | reconstructed and clean counts, distinct haplotypes, wild-type count and fraction, entropy (raw and full-coverage), coverage and identity quantiles, counts of alternatives, bubbles and SNV sites |
 | `tile` | one accession | nothing | `rows` (five reasons a table row was unusable) and `accessions` (four flags) | tiers, quantiles, entropy (raw, full-coverage and folded), wild-type count and fraction, the ten most frequent haplotypes |
 | `merge` | one accession counted in an input | `alignments`: how many inputs were read, and how many in each form (`per_accession`, `collapsed`) | `accessions.clean_partial`: rows of `tile --include-partials` passed over | clean count, distinct haplotypes, accessions with trusted indels, wild-type count and fraction, entropy, under the names `walk` uses |
 | `sieve` | one input record | nothing | `records`: `exact_duplicates` (null under `--no-dedup`, where copies are not counted apart), `failed_gates`, `no_kmers`, `not_promoted` | records in, unique and promoted, and whether a reference row was carried through; `wildtype_restored`, the wild-type rows (`tag=WT`) written although the sieve had not promoted them, null when the input has none; under `--month-partition`, how many records carry a month (`dated`) and how many months there are (`months`), both null otherwise |
