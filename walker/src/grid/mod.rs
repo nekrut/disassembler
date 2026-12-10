@@ -284,6 +284,7 @@ fn lift(other: &[u8], grid: &[u8]) -> Lift {
     let ends = Ends {
         start: (0, slack.min(grid.len())),
         end: (grid.len().saturating_sub(slack), grid.len()),
+        anchor: None,
     };
     let path = match gotoh::fit(other, grid, &Nucleotide, ends, Ties::default(), ALIGN_BUDGET) {
         Ok(Some(p)) => p,
@@ -361,7 +362,8 @@ pub fn place(
     };
     let believable = |p: &Placement| p.matched_fraction() >= MIN_PLACED_IDENTITY;
 
-    let mut placed = if from < to { run(Ends::near(from, to, SPAN_SLACK, m))? } else { None };
+    // Anchored on the span the graph aligner gave: its ends are evidence, not a hint.
+    let mut placed = if from < to { run(Ends::anchored(from, to, SPAN_SLACK, m))? } else { None };
     if !placed.as_ref().is_some_and(believable) {
         // The span was wrong, or the primary is not what it said. Look everywhere once.
         let anywhere = run(Ends::free(m))?;

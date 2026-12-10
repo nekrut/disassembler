@@ -70,8 +70,9 @@ conda env create -f environment.yml && conda activate disassembler   # pip insta
 
 `disassembler` finds `logan-walker` and the sieve through `--walker-bin` and `--sieve-bin`,
 then `DISASSEMBLER_WALKER_BIN` and `DISASSEMBLER_SIEVE_BIN`, then `PATH`, then the source
-tree's build locations. It checks each binary's version before using it and says so when one
-is too old.
+tree's build locations. A path named by a flag or a variable is the one that runs: if it is
+not there the run stops with exit 127, and nothing else is tried. It checks each binary's
+version before using it and says so when one is too old.
 
 ## Quick start
 
@@ -110,6 +111,10 @@ disassembler stratify --input kmindex_result.json -o cohort.txt
 split -l 500 -d -a 3 --additional-suffix=.txt cohort.txt part_
 for p in part_*.txt; do
     disassembler walk --ref queries/markers/zika_ns5.fasta --input "$p" -o "${p%.txt}.fasta" --no-merge --allow-empty
+done
+# A piece that did not exit 0 has written what it finished: rerun it before merging
+for p in part_*.txt; do
+    grep -qs '"exit_code": 0,' "${p%.txt}.summary.json" || echo "not finished: $p"
 done
 disassembler merge --input part_*.fasta -o zika_ns5.fasta
 ```

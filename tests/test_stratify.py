@@ -80,6 +80,22 @@ class TestPrimitives(unittest.TestCase):
 
 
 class TestKmindex(Base):
+    def test_a_json_object_that_is_not_a_result_is_refused_even_when_empty_is_allowed(self):
+        # Both were exit 0: the scores file as a cohort of nothing, the summary as a cohort
+        # of its own key names.
+        flat = self.write("scores.json", json.dumps({"SRR1": 0.9, "SRR2": 0.8}))
+        ours = self.write("x.summary.json", json.dumps(
+            {"schema": 3, "tool": {"name": "tile"}, "cohort": {"tiers": {"clean_full": 10}}}))
+        for path, needle in ((flat, "not a kmindex result"), (ours, "summary of a disassembler")):
+            with self.subTest(path=path):
+                rc, _o, err = self.run_cli("-i", path, "--allow-empty")
+                self.assertEqual(rc, 1, err)
+                self.assertIn(needle, err)
+                self.assertFalse(self.out.exists())
+                run = self.summary()["run"]
+                self.assertEqual((run["status"], run["exit_code"]), ("failed", 1))
+                self.assertIn(needle, run["error"])
+
     def test_no_bins_passes_everything_through_in_score_order(self):
         rc, out, err = self.run_cli("-i", self.kmindex({"SRR3": 0.2, "SRR1": 0.9, "SRR2": 0.9}))
         self.assertEqual(rc, 0, err)
@@ -157,6 +173,53 @@ class TestLexicmap(Base):
         rows = aln.with_name("aln.accessions.tsv").read_text().splitlines()[1:]
         self.assertEqual([r.split("\t")[0] for r in rows], ["SRR2"])
         self.assertEqual(rows[0].split("\t")[tiler.TABLE_COLUMNS.index("hsps_merged")], "2")
+
+    def test_a_filtered_table_read_as_input_is_not_removed_as_a_stale_output(self):
+        # `--input cohort.filtered.tsv -o cohort.txt`: the input sits at the name of an
+        # output this run was not asked for, and was deleted when the run finished.
+        self.out.parent.mkdir(parents=True)
+        table = self.out.with_name("cohort.filtered.tsv")
+        text = LEX_HEADER + lex_row("SRR1", 99.0) + lex_row("SRR2", 55.5)
+        table.write_text(text)
+        rc, _o, err = self.run_cli("-i", str(table))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.picked(), ["SRR1", "SRR2"])
+        self.assertEqual(table.read_text(), text)
+        # Asked to write it there, the run is refused instead.
+        rc, _o, err = self.run_cli("-i", str(table), "--filtered-table")
+        self.assertEqual(rc, 2)
+        self.assertIn("would overwrite the input", err)
+        self.assertEqual(table.read_text(), text)
+
+    def test_a_filtered_table_needs_an_input_that_can_be_read_twice(self):
+        import os, threading
+        text = (LEX_HEADER + lex_row("SRR1", 99.0)).encode()
+        r, w = os.pipe()
+
+        def feed():
+            with os.fdopen(w, "wb") as f:
+                f.write(text)
+        t = threading.Thread(target=feed, daemon=True)
+        t.start()
+        try:
+            rc, _o, err = self.run_cli("-i", f"/dev/fd/{r}", "--filtered-table")
+        finally:
+            os.close(r)
+        t.join(10)
+        self.assertEqual(rc, 2, err)
+        self.assertIn(f"so the input cannot be a pipe (/dev/fd/{r})", err)
+        self.assertEqual([p.name for p in self.out.parent.glob("*.part")], [])
+        self.assertEqual(self.summary()["run"]["status"], "failed")
+        # Without the table, a pipe is an input like any other.
+        r, w = os.pipe()
+        t = threading.Thread(target=feed, daemon=True)
+        t.start()
+        try:
+            rc, _o, err = self.run_cli("-i", f"/dev/fd/{r}")
+        finally:
+            os.close(r)
+        t.join(10)
+        self.assertEqual((rc, self.picked()), (0, ["SRR1"]), err)
 
     def test_the_filtered_table_goes_where_it_is_told(self):
         named = self.tmp / "elsewhere" / "subset.tsv"

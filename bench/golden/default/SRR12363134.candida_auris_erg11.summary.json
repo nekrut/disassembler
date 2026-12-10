@@ -21,6 +21,7 @@
     "hops": 5,
     "subgraph_nodes_per_base_guard": 3.0,
     "max_size_mb": 4096,
+    "max_subgraph_nodes": 1000000,
     "min_cov": 0.85,
     "primary_metric": "matched",
     "primary_tie_eps": 0.002,

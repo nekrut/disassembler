@@ -170,6 +170,36 @@ class TestHandover(WalkCase):
         self.assertEqual(self.seen()["args"], ["-a", "SRR1", "-o", "x.fasta"])
 
 
+class TestEmptyCohort(WalkCase):
+    """An input that names no accession is an empty list for the walker to judge by its own
+    --allow-empty. Refusing it here left `stratify --allow-empty` with nothing to feed."""
+
+    def handed_nothing(self, r, origin):
+        self.assertEqual(r.returncode, 7, r.stderr)
+        self.assertEqual((self.dir / "list").read_text(), "")
+        self.assertEqual(self.seen()["origin"], origin)
+        self.assertIn("0 accessions", r.stderr)
+
+    def test_an_empty_list(self):
+        for text in ("", "# nothing was selected\n\n"):
+            with self.subTest(text=text):
+                path = self.write("list.txt", text)
+                self.handed_nothing(self.walk("--input", path, "-o", "y.fasta", "--allow-empty"),
+                                    path)
+                self.assertEqual(self.seen()["args"][-3:], ["-o", "y.fasta", "--allow-empty"])
+
+    def test_an_empty_standard_input(self):
+        self.handed_nothing(self.walk("--input", "-", "-o", "y.fasta", stdin=""), "-")
+
+    def test_a_discovery_output_with_no_hits(self):
+        for name, text in (("acc.tsv", "accession\tstatus\n"),
+                           ("hits.tsv", LEXICMAP.splitlines(keepends=True)[0]),
+                           ("km.json", json.dumps({"index": {"gene": {}}}))):
+            with self.subTest(name=name):
+                path = self.write(name, text)
+                self.handed_nothing(self.walk("--input", path, "-o", "y.fasta"), path)
+
+
 class TestRefusals(WalkCase):
     def refused(self, r, needle):
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -188,9 +218,9 @@ class TestRefusals(WalkCase):
         path = self.write("acc.tsv", "accession\nSRR1\n../../etc/passwd\n")
         self.refused(self.walk("--input", path, "-o", "y.fasta"), "not usable accessions")
 
-    def test_a_table_with_no_rows(self):
-        path = self.write("acc.tsv", "accession\tstatus\n")
-        self.refused(self.walk("--input", path, "-o", "y.fasta"), "names no accessions")
+    def test_a_json_object_that_is_not_a_kmindex_result(self):
+        path = self.write("scores.json", json.dumps({"SRR1": 0.9, "SRR2": 0.8}))
+        self.refused(self.walk("--input", path, "-o", "y.fasta"), "not a kmindex result")
 
     def test_two_tables_are_not_read_together(self):
         a = self.write("a.tsv", LEXICMAP)
@@ -238,6 +268,46 @@ class TestAgainstTheWalker(WalkCase):
         self.assertEqual(summary["tool"]["disassembler"], __version__)
         self.assertEqual(summary["inputs"]["source"]["n_requested"], 2)
         self.assertNotIn("/dev/fd", r.stderr)
+
+    def test_a_list_saved_by_a_windows_editor_is_read_as_the_front_end_counted_it(self):
+        # A bare list reaches the binary untouched, so both have to read these the same way.
+        for name, data in (("bom.txt", b"\xef\xbb\xbfSRR1\r\nSRR2\r\n"),
+                           ("cr.txt", b"SRR1\rSRR2\r")):
+            (self.dir / name).write_bytes(data)
+            r = self.fetch("--input", name, "-o", str(self.dir / "f.summary.json"),
+                           "--accession-table")
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertIn("2 accessions", r.stderr)
+            self.assertNotIn("not a usable accession", r.stderr)
+            rows = (self.dir / "f.accessions.tsv").read_text().splitlines()
+            self.assertEqual([row.split("\t")[0] for row in rows[1:]], ["SRR1", "SRR2"], name)
+
+    def test_an_empty_cohort_is_an_empty_alignment(self):
+        ref = "ATGGCTGAAAAACTGGGTACCTTCCAGGATATCCGTGTGGCTGAAAAACTGGGTACCTTCTAA"
+        self.write("q.fa", f">gene\n{ref}\n")
+        ga = self.dir / "GraphAligner"
+        ga.write_text('#!/bin/sh\necho "GraphAligner bioconda 1.0.17b-"\n')
+        ga.chmod(0o755)
+        empty = self.write("list.txt", "")
+
+        def walk(*extra):
+            return self.walk("--input", empty, "--ref", "q.fa", "-o", "x.fasta", "--offline",
+                             "--unitigs-cache", "cache", "--graphaligner", str(ga),
+                             "--scratch-dir", str(self.dir), *extra, binary=REAL_WALKER)
+
+        r = walk()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no accessions were given", r.stderr)
+        self.assertIn("--allow-empty", r.stderr)
+        self.assertNotIn("/dev/fd", r.stderr)
+        r = walk("--allow-empty")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.dir / "x.fasta").read_text(),
+                         f">REFERENCE_gene len=63 count=0 type=reference\n{ref}\n")
+        run = json.loads((self.dir / "x.summary.json").read_text())
+        self.assertEqual((run["run"]["status"], run["run"]["exit_code"], run["run"]["n_ok"]),
+                         ("failed", 0, 0))
+        self.assertEqual(run["inputs"]["source"]["n_requested"], 0)
 
     def test_an_output_named_after_o_may_not_replace_the_table_that_was_read(self):
         path = self.write("f.accessions.tsv", "accession\tstatus\nSRR1\tok\n")

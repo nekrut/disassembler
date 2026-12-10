@@ -13,6 +13,8 @@ from __future__ import annotations
 import contextlib
 import gzip
 import io
+import os
+import stat
 import sys
 import zlib
 from pathlib import Path
@@ -98,6 +100,18 @@ def open_input(path):
     else:
         with open_text(path) as fh:
             yield fh
+
+
+def rereadable(path) -> bool:
+    """Whether a path can be opened a second time and give the same bytes. Standard input
+    and a pipe (`<(zcat x)`, a FIFO) cannot: the first reader takes what there is."""
+    if str(path) == "-":
+        return False
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return True   # the open that follows says what is wrong with it
+    return stat.S_ISREG(mode) or stat.S_ISDIR(mode)
 
 
 def read_text(path) -> str:

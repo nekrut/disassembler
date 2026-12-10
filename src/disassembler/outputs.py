@@ -80,19 +80,33 @@ def add_optional_output(parser, flag: str, spec: tuple, help: str) -> None:
                         help=f"{help} [{name}]")
 
 
-def resolve(primary, requested: dict, specs: dict, inputs=(), summary: bool = True) -> dict:
+def _shown(name: str) -> str:
+    """An output as the command line names it."""
+    return {"primary": "-o", "summary": "the summary"}.get(name, "--" + name.replace("_", "-"))
+
+
+class Paths(dict):
+    """What `resolve` returns: each output's path by name, and in `inputs` the files the run
+    reads, symlinks followed, so nothing that tidies up afterwards can take one for its own."""
+
+    inputs: frozenset = frozenset()
+
+
+def resolve(primary, requested: dict, specs: dict, inputs=(), summary: bool = True) -> Paths:
     """Paths for a run: `{"primary", "summary", <each optional output or None>}`.
 
     `requested` maps an output's name to None (not asked for), `DERIVE`, or a path.
     `summary` is None under `--no-summary`.
-    Raises `UsageError` when `-o` is unusable or two files would land on one path.
+    Raises `UsageError` when `-o` is unusable, two files would land on one path, or an output
+    would replace an input. Paths are compared as the files they name: `-i link -o target`,
+    with `link` pointing at `target`, read the alignment and then wrote over it.
     """
     raw = str(primary)
     primary = Path(primary)
     if raw in ("", "-") or raw.endswith(("/", os.sep)) or primary.is_dir():
         raise UsageError(f"-o {raw!r} must name a file: it is the primary output, and the "
                          f"other outputs are named after it")
-    out = {"primary": primary, "summary": summary_path(primary) if summary else None}
+    out = Paths({"primary": primary, "summary": summary_path(primary) if summary else None})
     for name, (word, ext) in specs.items():
         want = requested.get(name)
         out[name] = None if want is None else (
@@ -102,13 +116,27 @@ def resolve(primary, requested: dict, specs: dict, inputs=(), summary: bool = Tr
     for name, path in out.items():
         if path is None:
             continue
-        key = os.path.abspath(path)
+        key = os.path.realpath(path)
         if key in seen:
-            raise UsageError(f"{name} and {seen[key]} would both be written to {path}")
+            raise UsageError(f"{_shown(seen[key])} and {_shown(name)} would both be written "
+                             f"to {path}")
         seen[key] = name
-    for src in inputs:
-        if src and src != "-" and os.path.abspath(src) in seen:
-            raise UsageError(f"{seen[os.path.abspath(src)]} would overwrite the input {src}")
+    given = [str(src) for src in inputs if src and str(src) != "-"]
+    for src in given:
+        key = os.path.realpath(src)
+        if key in seen:
+            raise UsageError(f"{_shown(seen[key])} would overwrite the input {src}")
+        for name, path in out.items():
+            if path is None:
+                continue
+            # Each output is written beside itself as `<name>.part` and renamed into place.
+            if os.path.realpath(f"{path}.part") == key:
+                raise UsageError(f"{_shown(name)} is written through {path}.part, which is "
+                                 f"the input {src}")
+            if os.path.isdir(src) and os.path.realpath(path).startswith(key + os.sep):
+                raise UsageError(f"{_shown(name)} would be written into {src}, which is read "
+                                 f"as input")
+    out.inputs = frozenset(os.path.realpath(src) for src in given)
     return out
 
 
@@ -117,13 +145,21 @@ def stale(primary, requested: dict, specs: dict) -> list:
 
     A rerun with fewer outputs would otherwise leave an earlier run's files beside the new
     primary, looking like part of it. Explicitly named files are never candidates. The
-    summary is one when `requested` (the result of `resolve`) holds it as None.
+    summary is one when `requested` (the result of `resolve`) holds it as None. A file this
+    run read is never one, whatever it is called: `--input subset.filtered.tsv -o subset.txt`
+    put the input at the name of an output that was not asked for.
     """
     gone = [derive(primary, word, ext) for name, (word, ext) in specs.items()
             if requested.get(name) is None]
     if requested.get("summary", True) is None:
         gone.append(summary_path(primary))
-    return gone
+    return not_inputs(requested, gone)
+
+
+def not_inputs(paths: dict, candidates) -> list:
+    """`candidates` without the files `paths` (the result of `resolve`) records as inputs."""
+    inputs = getattr(paths, "inputs", frozenset())
+    return [p for p in candidates if os.path.realpath(p) not in inputs]
 
 
 class Staged:
@@ -168,9 +204,9 @@ def usage_error(tool: str, e: Exception) -> int:
 
 
 __all__ = [
-    "DERIVE", "EX_ALL_ERRORED", "EX_FAIL", "EX_OK", "EX_SOME_ERRORED", "EX_TEMPFAIL",
+    "DERIVE", "Paths", "EX_ALL_ERRORED", "EX_FAIL", "EX_OK", "EX_SOME_ERRORED", "EX_TEMPFAIL",
     "EX_TOOL_NOT_FOUND", "EX_USAGE", "Staged", "UsageError", "add_allow_empty",
     "add_input_flag", "add_no_summary", "add_optional_output", "add_output_flag",
     "add_ref_flag", "derive",
-    "empty_verdict", "resolve", "stale", "summary_path", "usage_error",
+    "empty_verdict", "not_inputs", "resolve", "stale", "summary_path", "usage_error",
 ]

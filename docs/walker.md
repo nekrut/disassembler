@@ -54,8 +54,9 @@ For each accession, given a reference CDS:
    run's progress is written as it goes, so a run that is killed still leaves what it had
    reconstructed.
 
-Accessions are fetched and processed in parallel (`--fetch-workers` download, `-w` compute), and
-outputs are written in input order whatever order the work finishes in.
+Accessions are fetched and processed in parallel (`-w` compute workers, and as many downloads,
+at most eight, unless `--fetch-workers` says otherwise), and outputs are written in input order
+whatever order the work finishes in.
 
 ## Running it
 
@@ -89,7 +90,9 @@ GraphAligner 1.0.17b must be on `PATH`, or named with `--graphaligner <PATH>` (s
 The walker checks it once at startup, before downloading anything, logs its version, and warns
 if it is not 1.0.17b.
 `disassembler` finds the walker through `--walker-bin`, then `DISASSEMBLER_WALKER_BIN`, then
-`PATH`, then `walker/target/release/logan-walker` in a source checkout.
+`PATH`, then `walker/target/release/logan-walker` in a source checkout. A path named by the
+flag or the variable is used or reported missing (exit 127); it never falls back to another
+build.
 
 To reproduce the original one-haplotype-per-accession behaviour (the golden fixtures' first
 set), use `--prune-frac 0.0 --no-prefer-majority`.
@@ -150,10 +153,14 @@ themselves, off the grid, when you want them.
 The primary is placed by an exact affine-gap alignment of the whole primary onto the grid
 reference: match +1, mismatch -2, a base that is not A, C, G or T 0, gap open 12, gap extend
 1. A mismatch costs twice an extension, so a run of mismatches is never rewritten as a
-deletion beside an insertion. The alignment may start and stop within 10 bases of where the
-graph alignment said the primary starts and stops on the reference, and what lies outside is
-uncovered rather than deleted, so it is never charged. Among placements that score the same,
-a gap goes on a codon boundary of a coding reference when one of them has it there.
+deletion beside an insertion. The alignment is anchored where the graph alignment said the
+primary starts and stops on the reference: either end may move up to 10 bases from there, at
+the price of a gap as long as the move. What lies outside the ends is uncovered rather than
+deleted. The price matters near an end. If an end could move for nothing, an indel ten or so
+bases in would compete with starting one column late and mismatching the bases between, and
+where those bases are repetitive the mismatches win: a frameshift comes out as a clean row
+with substitutions the sample does not carry. Among placements that score the same, a gap
+goes on a codon boundary of a coding reference when one of them has it there.
 
 A placement is believed only if at least 60% of the primary's bases sit in a column and match
 it. One that does not is tried again with its ends free, and failing that the accession is
@@ -200,7 +207,12 @@ second implementation that is held to the same answers by a shared set of cases
   `--allow-frameshifts` waives the frame rule and nothing else; the stop rule still applies.
 - **An indel within 10 bases of either end of the row is reported as `(edge)` and not
   trusted**: there is too little sequence beyond it to tell an indel from a ragged end. It is
-  not part of the frame rule, and not part of what makes two haplotypes different.
+  not part of the frame rule, and not part of what makes two haplotypes different. Most of
+  them are ragged ends: a path that runs on past the stop codon, or round a circular genome
+  into its own start, shows up as an insertion at the last base. The cost is the indel that
+  is real: a base inserted nine bases into a gene is untrusted too, and since an insertion
+  has no column, that row is the reference's row and is counted with it. The `indels` column
+  of the accession table and the `--per-accession` headers still show it.
 - **The genetic code is `--genetic-code`** (default 11). It decides which codons are stops, and
   what `--align-aa` translates. The shipped *C. auris* ERG11 marker is code 12, which differs
   from 11 only in reading CTG as Ser and has the same stop codons, so there it matters to
@@ -319,6 +331,17 @@ and in the header of the reconstructed sequence:
   branches clearing both frequency floors and all four are length-changing or never rejoin, so
   a looser rule would have labelled it a mixture.
 - The summary's `cohort.mixed` counts the accessions flagged.
+- `minority_sites` is the number of forks at which the consensus considered moving the route
+  onto a more abundant allele and did not, and `refused_indels` lists the indel alleles among
+  them: `-1:0.8000` is an allele one base shorter than the primary that holds 80% of its
+  fork. The consensus never takes a frameshift, and by default never moves off a branch the
+  aligner walked that is itself a minority, for the reason above: most such branches are
+  artifacts, and the reference-like branch is usually the right one. Usually is not always.
+  A sample whose majority carries a one-base deletion is published as the wild-type minority
+  beside it, as a clean row with `min_vaf` 1.0, and `refused_indels` is the one place that
+  names the accession. Anything that depends on a frameshift or an indel being absent should
+  read this column; the summary's `discards.minority_sites` counts the same forks across the
+  cohort, by reason.
 
 Both are measured whatever outputs were asked for, with or without `--alts`: a mixture flag
 that is only computed when alternatives were requested would read `mixed=0` on a sequence

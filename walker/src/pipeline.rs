@@ -570,7 +570,9 @@ fn fetch_worker<F: Fetch + ?Sized>(
             }
             Err(e) => {
                 let result = result_for_error(index, accession, e.to_string(), &e);
-                if result.outcome == Outcome::Failed {
+                // A stopped fetch was said once for the run, by the fetcher.
+                let said = matches!(e, crate::error::Error::FetchStopped { .. });
+                if result.outcome == Outcome::Failed && !said {
                     eprintln!("{e}");
                 }
                 let _ = result_tx.send(result);
@@ -1145,6 +1147,7 @@ fn run_one(
         // The sites left on the minority allele are reported whether or not anything was
         // swapped: a route with no corrections and four forks it declined to move is not the
         // same result as a route with nothing to correct.
+        let swaps = report.swaps;
         majority = report;
         if let Some(fixed) = fixed {
             if let Some(mut h) = stages::stitch::stitch(vcfg, &graph, &fixed, &subgraph, query)? {
@@ -1156,7 +1159,7 @@ fn run_one(
                 // Only count corrections that reached the output. A swap whose restitch
                 // failed left the published primary unchanged, so reporting it would
                 // overstate what happened to this record.
-                majority_corrections = report.swaps;
+                majority_corrections = swaps;
             }
         }
     }

@@ -10,10 +10,12 @@ import contextlib
 import gzip
 import io
 import json
+import os
 import random
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -142,10 +144,28 @@ class TestFormat(unittest.TestCase):
         for rid in ("gene", "NC_045512.2/21563-25384", "sp|P0DTC2|SPIKE", "two words"):
             for count in (None, 0, 7498):
                 header = alignment.reference_row(rid, 60, CDS60, count).split("\n")[0][1:]
-                self.assertEqual(alignment.parse_reference(header), (rid, 60, count))
+                self.assertEqual(alignment.parse_reference(header), (rid, 60, count, None))
         for not_one in ("gene len=60 type=reference", "REFERENCE_gene len=60",
                         "REFERENCE_gene len=x type=reference", "haplotype_00001 count=1"):
             self.assertIsNone(alignment.parse_reference(not_one))
+
+    def test_a_sieve_marks_the_reference_row_of_what_it_thinned(self):
+        for rid in ("gene", "two words"):
+            for count in (None, 7498):
+                line = alignment.reference_row(rid, 60, CDS60, count).split("\n")[0] + "\n"
+                # Nothing dropped: the alignment is what its writer wrote.
+                self.assertEqual(alignment.sieved_header(line, 283, 283), line)
+                marked = alignment.sieved_header(line, 256, 283)
+                self.assertEqual(alignment.parse_reference(marked[1:-1]),
+                                 (rid, 60, count, (256, 283)))
+                self.assertTrue(marked.endswith(" sieved=256/283 type=reference\n"))
+                self.assertTrue(alignment.is_reference_row(marked))
+                # A second pass counts from the rows the first one read, dropping or not.
+                self.assertIn(" sieved=200/283 ", alignment.sieved_header(marked, 200, 256))
+                self.assertIn(" sieved=256/283 ", alignment.sieved_header(marked, 256, 256))
+        # A reference row this suite did not write is passed through as it is.
+        other = ">REFERENCE_x type=reference note=mine\n"
+        self.assertEqual(alignment.sieved_header(other, 1, 9), other)
 
     def test_a_haplotype_is_its_row_and_its_trusted_indels(self):
         self.assertEqual(
@@ -220,6 +240,8 @@ class TestIdentityWithTile(Work):
         s = self.summary("m")
         self.assertEqual(s["discards"], {"accessions": {"clean_partial": 1}})
         self.assertEqual((s["run"]["n_records"], s["run"]["n_ok"]), (N_CLEAN + 1, N_CLEAN))
+        # One row read did not reach the alignment.
+        self.assertEqual((s["run"]["status"], s["run"]["exit_code"]), ("partial", 0))
         self.assertEqual(s["inputs"]["source"]["n_requested"], N_CLEAN + 1)
         # Every clean accession, with the id the run itself gave it, and no other.
         want = {a: h for a, h in ids_of(self.dir / "whole.accessions.tsv").items() if h}
@@ -238,7 +260,9 @@ class TestIdentityWithTile(Work):
         self.assertEqual([ln.split("\t")[0] for ln in lines[1:]],
                          [a for a in COHORT if a not in ("PART1", "STOP1")])
         s = self.summary("m")
-        self.assertEqual(s["inputs"]["alignments"], {"n": 3, "per_accession": 3, "collapsed": 0})
+        self.assertEqual(s["inputs"]["alignments"],
+                         {"n": 3, "per_accession": 3, "collapsed": 0, "with_summary": 3,
+                          "nonzero_exit": 0, "both_forms": 0})
         self.assertEqual(s["cohort"], {
             "clean": N_CLEAN, "clean_unique_haplotypes": 6, "clean_with_indels": 2,
             "wildtype_count": 2, "wildtype_fraction": round(2 / N_CLEAN, 6),
@@ -428,6 +452,22 @@ class TestRefusals(Work):
         repeated = self.edited("repeated.fasta", self.col, lambda ls: ls.extend(ls[2:4]))
         self.refused([repeated], "repeats a haplotype of the same file")
 
+    def test_what_a_sieve_thinned_is_refused_in_either_form(self):
+        # The uncollapsed form has no count that would show the loss, so the sieve says it.
+        def thinned(lines):
+            del lines[-2:]
+            n = (len(lines) - 2) // 2
+            lines[0] = alignment.sieved_header(lines[0] + "\n", n, n + 1).rstrip("\n")
+
+        for name, source in (("per", self.per), ("col", self.col)):
+            sieved = self.edited(f"sieved_{name}.fasta", source, thinned)
+            self.assertIn(" sieved=", Path(sieved).read_text().splitlines()[0])
+            err = self.refused([sieved], "a sieve has thinned it (")
+            self.assertIn("then sieve the result", err)
+            # Before anything else is read through.
+            self.refused([self.per if name == "col" else self.col, sieved],
+                         "a sieve has thinned it (")
+
     def test_what_the_inputs_cannot_give_is_a_usage_error(self):
         err = self.refused([self.per, self.col], "--accession-table needs every input "
                            "uncollapsed", "--accession-table", rc=2)
@@ -448,6 +488,23 @@ class TestRefusals(Work):
         self.assertEqual(got, 2)
         self.assertIn("would overwrite the input", err)
         self.assertEqual(Path(self.per).read_bytes()[:10], b">REFERENCE")
+        # The same file under another name: a symlink was read and then written over.
+        before = Path(self.per).read_bytes()
+        link = self.dir / "piece_1.fasta"
+        link.symlink_to(self.per)
+        for i, o in ((str(link), self.per), (self.per, str(link))):
+            got, _, err = main(["merge", "-i", i, "-o", o])
+            self.assertEqual(got, 2, err)
+            self.assertIn("would overwrite the input", err)
+            self.assertEqual(Path(self.per).read_bytes(), before)
+        self.assertTrue(link.is_symlink())
+        # An input at the name an output is staged under was emptied before it was read.
+        part = self.dir / "all.fasta.part"
+        part.write_bytes(before)
+        got, _, err = main(["merge", "-i", str(part), "-o", str(self.dir / "all.fasta")])
+        self.assertEqual(got, 2, err)
+        self.assertIn("all.fasta.part, which is the input", err)
+        self.assertEqual(part.read_bytes(), before)
 
 
 class TestOutputs(Work):
@@ -508,8 +565,11 @@ class TestOutputs(Work):
                          f">REFERENCE_cds60 len=60 count=0 type=reference\n{CDS60}\n")
         run = self.summary("none")["run"]
         self.assertEqual((run["status"], run["exit_code"], run["n_ok"]), ("failed", 1, 0))
+        # --allow-empty changes the exit code and not the status, as in `walk` and `tile`.
         out, _, _ = self.merge(empty, "none", "--allow-empty")
-        self.assertEqual(self.summary("none")["run"]["exit_code"], 0)
+        run = self.summary("none")["run"]
+        self.assertEqual((run["status"], run["exit_code"], run["n_ok"]), ("failed", 0, 0))
+        self.assertNotIn("error", run)
         # An empty shard beside a full one is nothing special.
         out, _, _ = self.merge([empty[0], *self.per], "some")
         self.assertEqual(Path(out).read_bytes(),
@@ -542,8 +602,96 @@ class TestOutputs(Work):
         _, _, err = self.merge([collapsed, self.per[0]], "twice")
         self.assertIn("If they are one run in two forms, it has been counted twice", err)
         self.assertIn(f"{collapsed} (collapsed) and {self.per[0]} (per-accession)", err)
+        self.assertEqual(self.summary("twice")["inputs"]["alignments"]["both_forms"], 1)
         _, _, err = self.merge([collapsed, self.per[1]], "fine")
         self.assertEqual(err, "")
+        self.assertEqual(self.summary("fine")["inputs"]["alignments"]["both_forms"], 0)
+
+    def test_a_pipe_is_read_once(self):
+        whole = Path(self.tile("whole", [a for s in SHARDS for a in s])).read_bytes()
+
+        def feed(open_for_writing, data):
+            def go():
+                with open_for_writing() as f:
+                    f.write(data)
+            t = threading.Thread(target=go, daemon=True)
+            t.start()
+            return t
+
+        # `/dev/fd/N`, which is what the shell gives for `<(zcat piece.gz)`.
+        r, w = os.pipe()
+        t = feed(lambda: os.fdopen(w, "wb"), gzip.compress(Path(self.per[1]).read_bytes()))
+        try:
+            out, _, err = self.merge([self.per[0], f"/dev/fd/{r}", self.per[2]], "fd")
+        finally:
+            os.close(r)
+        t.join(10)
+        self.assertEqual(Path(out).read_bytes(), whole)
+        # A named pipe: opened twice, the second open waits for a writer that has gone.
+        fifo = self.dir / "piece.fifo"
+        os.mkfifo(fifo)
+        t = feed(lambda: open(fifo, "wb"), Path(self.per[1]).read_bytes())
+        out, _, err = self.merge([self.per[0], str(fifo), self.per[2]], "fifo")
+        t.join(10)
+        self.assertEqual(Path(out).read_bytes(), whole)
+        self.assertEqual(self.summary("fifo")["inputs"]["alignments"]["with_summary"], 2)
+
+    def test_a_piece_whose_run_did_not_exit_0_is_said_so(self):
+        clean, _, err = self.merge(self.per, "clean")
+        self.assertEqual(err, "")
+        beside = Path(self.per[1]).with_suffix(".summary.json")
+        own = json.loads(beside.read_text())
+
+        def with_run(**changes):
+            s = json.loads(json.dumps(own))
+            s["run"].update(changes)
+            return s
+
+        def noted(s, name):
+            beside.write_text(s if isinstance(s, str) else json.dumps(s))
+            out, _, err = self.merge(self.per, name)
+            self.assertEqual(Path(out).read_bytes(), Path(clean).read_bytes())
+            a = self.summary(name)["inputs"]["alignments"]
+            return (a["with_summary"], a["nonzero_exit"]), err
+
+        # Some accessions of that piece errored, as a walk says it.
+        s = with_run(exit_code=4)
+        s["discards"]["accessions"]["error"] = 2
+        got, err = noted(s, "short")
+        self.assertEqual(got, (3, 1))
+        self.assertIn(f"[warn] {self.per[1]} is from a run that exited 4 (2 accession(s) "
+                      f"errored, by the summary beside it). What that run did not finish is "
+                      f"not in the merged alignment.", err)
+        self.assertEqual(self.summary("short")["run"]["exit_code"], 0)
+        # A run that failed for a reason of its own.
+        got, err = noted(with_run(exit_code=1, status="failed", error="disk full"), "failed")
+        self.assertEqual(got, (3, 1))
+        self.assertIn("exited 1 (disk full, by the summary beside it)", err)
+        # A summary that is not this alignment's own says nothing about it.
+        other_ref = json.loads(json.dumps(with_run(exit_code=4)))
+        other_ref["inputs"]["references"][0]["sha256"] = "0" * 64
+        other_tool = with_run(exit_code=4)
+        other_tool["tool"]["name"] = "sieve"
+        for s in (with_run(exit_code=4, n_ok=own["run"]["n_ok"] + 1), other_ref, other_tool,
+                  "{not json", "[1, 2]"):
+            got, err = noted(s, "other")
+            self.assertEqual((got, err), ((2, 0), ""))
+        # More than three are counted, not listed.
+        for p in self.per:
+            path = Path(p).with_suffix(".summary.json")
+            s = json.loads(path.read_text()) if path != beside else json.loads(json.dumps(own))
+            s["run"]["exit_code"] = 3
+            path.write_text(json.dumps(s))
+        extra = [self.tile(f"x{i}", [f"A{i + 7}"], "--no-merge") for i in range(2)]
+        for p in extra:
+            path = Path(p).with_suffix(".summary.json")
+            s = json.loads(path.read_text())
+            s["run"]["exit_code"] = 4
+            path.write_text(json.dumps(s))
+        _, _, err = self.merge(self.per + extra, "many")
+        self.assertEqual(err.count("is from a run that exited"), 3)
+        self.assertIn("and 2 more input(s) from runs that did not exit 0", err)
+        self.assertEqual(self.summary("many")["inputs"]["alignments"]["nonzero_exit"], 5)
 
     def test_the_summary_does_not_grow_with_the_number_of_inputs(self):
         def many(n):

@@ -52,6 +52,10 @@ instead. The per-tool tables are at the end of [`stratify.md`](stratify.md),
   later and refuses an older one, with exit 127, saying which version it found. A binary that
   does not answer `--version` at all is older than that. Install a newer one, or point
   `--sieve-bin` or `DISASSEMBLER_SIEVE_BIN` at one.
+- **A path was named and nothing ran (exit 127).** `--walker-bin`, `--sieve-bin` and the two
+  `DISASSEMBLER_*_BIN` variables name the binary to use. If the path is not an executable
+  file the run stops and says so; it does not fall back to `PATH` or to the checkout, which
+  would run a different build than the one asked for. Unset the variable or fix the path.
 - **The sieve binary dies with SIGILL (exit 132).** Its Makefile builds with `-march=native`,
   so a binary copied from another machine is illegal on this CPU. Rebuild it on the machine
   that runs it.
@@ -67,6 +71,9 @@ summary's `discards` block has the same counts for the whole run.
 
 For `walk`, the outcomes that are not errors:
 
+- No accession at all: the list was empty, or the discovery output held no hits. The run says
+  `no accessions were given`, writes the reference row alone, and exits 1 unless
+  `--allow-empty` is set.
 - `no_anchors`: no unitig shares enough k-mers with the reference. The gene is not in that
   accession, or the reference is too divergent. Lowering `--min-shared-kmers` or `-k` widens
   the net.
@@ -107,9 +114,17 @@ row. Fix the code, trim the reference to the CDS, or pass `--non-coding`.
 - **`/dev/shm` is 64 MB in a default Docker container**, and that is where the walker puts its
   scratch GFA and GAF. Point `--scratch-dir` at a real directory inside the container.
 - **The run is using more memory than expected.** The walker prints its bound at startup. It
-  is `--max-subgraph-nodes` times about 150 bytes per compute worker, so lower `-w` and
-  `--fetch-workers`; they multiply. See
+  is `--max-subgraph-nodes` times about 150 bytes per compute worker, so lower `-w`
+  (`--fetch-workers` follows it unless it is given). See
   [`walker_reference.md`](walker_reference.md#memory).
+- **`the Logan bucket has not answered in this run`.** The walker could not reach
+  `logan-pub.s3.amazonaws.com`: the machine has no outbound network, a firewall is in the way,
+  or a proxy is needed and not set (`HTTPS_PROXY` is honoured). It stops fetching after its
+  first batch of accessions and reports the ones it did not try as errors, so the run exits 3,
+  or 4 when the cache supplied some rows. When the message says `for N minutes` the bucket
+  went quiet in the middle of a run: rerun the same list, with `--unitigs-cache` so what was
+  fetched is kept. See
+  [`walker_reference.md`](walker_reference.md#when-the-bucket-does-not-answer).
 - **The disk filled.** Downloads and the adjacency spool both go under `--spool-dir`, which
   defaults to `--unitigs-cache` when set and the system temp directory otherwise. A write that
   runs out of space is reported as `too_large` for that accession rather than failing the run.
@@ -181,6 +196,12 @@ killed run leaves nothing half-written under a name you asked for.
   `haplotype_NNNNN` ids and cannot be concatenated. `disassembler merge` collapses them as one
   cohort, and `--no-merge` on the runs leaves their alignments in the form it reproduces a
   single run from. See [`merge.md`](merge.md).
+- **`merge` says "a sieve has thinned it".** The input was sieved before it was merged, and
+  the rows the sieve dropped took their counts with them. Merge the alignments as `walk` or
+  `tile` wrote them, then sieve the merged one.
+- **`merge` warns that an input "is from a run that exited 4".** That piece's job stopped
+  short: some of its accessions errored, and they are not in the merged alignment. The piece's
+  accession table says which; rerun the piece, then merge again.
 - **`haplotype_id` is empty for every accession, and the summary's haplotype count is
   `null`.** The run was given `--no-merge`, so it numbered and counted nothing.
   `disassembler merge --accession-table` writes the ids for the merged alignment.

@@ -1926,6 +1926,145 @@ fn a_primary_crossing_two_unphased_sites_is_labelled_mixed() {
     assert!(header.contains(" min_vaf=0.600"), "header:\n{header}");
 }
 
+/// With no network a run ends after its first batch of accessions, not after every accession
+/// has used all its attempts, and what the cache holds is still walked.
+///
+/// The network is a proxy address nothing listens on, so no request leaves the machine.
+#[test]
+fn a_run_with_no_network_stops_fetching_and_still_reads_its_cache() {
+    let f = Fixture::bubble("no-network");
+    let listed: Vec<String> =
+        std::iter::once("SRRFAKE0".to_string()).chain((1..=9).map(|i| format!("NONET{i}"))).collect();
+    std::fs::write(f.dir.join("accs.txt"), listed.join("\n") + "\n").unwrap();
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+    };
+    let mut c = Command::new(BIN);
+    for name in ["NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy"] {
+        c.env_remove(name);
+    }
+    for name in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy"] {
+        c.env(name, &dead);
+    }
+    c.env_remove("LOGAN_KEEP_SCRATCH");
+    c.arg("--scratch-dir").arg(f.dir.join("scratch"))
+        .arg("--graphaligner").arg(f.dir.join("ga_replay"))
+        .arg("--input").arg(f.dir.join("accs.txt"))
+        .arg("--ref").arg(f.dir.join("q.fasta"))
+        .arg("--unitigs-cache").arg(f.dir.join("cache"))
+        .arg("-o").arg(f.dir.join("out").join("aln.fasta"))
+        .arg("--accession-table").arg(f.dir.join("out").join("acc.tsv"))
+        // One fetch worker follows from one compute worker, so the order below is fixed.
+        .args(["-w", "1", "--fetch-attempts", "1"]);
+    let started = Instant::now();
+    let out = c.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    assert!(err.contains("1 fetching"), "{err}");
+
+    assert_eq!(err.matches("the Logan bucket has not answered in this run").count(), 1, "{err}");
+    assert!(err.contains("2 accessions in a row got no response"), "{err}");
+    // Said once for the run, not once for each accession it left.
+    assert!(!err.contains("not fetched"), "{err}");
+
+    let rows = f.table();
+    let detail = |acc: &str| {
+        let r = rows.iter().find(|r| r["accession"] == acc).unwrap();
+        (r["outcome"].clone(), r["detail"].clone())
+    };
+    assert_eq!(detail("SRRFAKE0").0, "success");
+    for acc in ["NONET1", "NONET2"] {
+        let (outcome, why) = detail(acc);
+        assert_eq!(outcome, "error");
+        assert!(why.contains("fetch failed: giving up after 1 failed attempts"), "{acc}: {why}");
+    }
+    for i in 3..=9 {
+        let (outcome, why) = detail(&format!("NONET{i}"));
+        assert_eq!(outcome, "error");
+        assert!(why.contains("not fetched: the Logan bucket was not answering"), "NONET{i}: {why}");
+    }
+    let aln = std::fs::read_to_string(f.dir.join("out").join("aln.fasta")).unwrap();
+    assert_eq!(aln.matches("\n>").count(), 1, "{aln}");
+}
+
+/// What Excel and Windows editors save: a byte-order mark, CRLF or lone CR line ends.
+#[test]
+fn a_list_and_a_reference_saved_by_a_windows_editor_are_read() {
+    let f = Fixture::bubble("bom-crlf");
+    let plain = f.cmd_ga("ga_replay", "cache", &[]).output().unwrap();
+    assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stderr));
+    let want = std::fs::read(f.dir.join("out").join("aln.fasta")).unwrap();
+
+    for (list, reference) in [
+        ("\u{feff}SRRFAKE0\r\n".to_string(), format!("\u{feff}>gene\r\n{BUBBLE_QUERY}\r\n")),
+        ("# mine\rSRRFAKE0\r".to_string(), format!(">gene\r{BUBBLE_QUERY}\r")),
+    ] {
+        std::fs::write(f.dir.join("accs.txt"), &list).unwrap();
+        std::fs::write(f.dir.join("q.fasta"), &reference).unwrap();
+        let out = f.cmd_ga("ga_replay", "cache", &[]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{list:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(f.dir.join("out").join("aln.fasta")).unwrap(), want, "{list:?}");
+    }
+}
+
+/// An indel allele the consensus refuses is named in the accession's own row.
+///
+/// The consensus never takes a frameshift: in a de Bruijn graph most length-changing branches
+/// are homopolymer artefacts, and the reference-like branch the aligner walks is usually the
+/// right one. Not always. Here 80% of the sample lacks one base and the primary is the other
+/// 20%, published as a clean row identical to the reference, and until this column the only
+/// trace was a count of forks in the summary, which names no accession.
+#[test]
+fn an_indel_majority_the_consensus_refuses_is_in_the_accession_table() {
+    let f = Fixture::bubble("refused-indel");
+    // The same bubble, with the unwalked branch one base shorter and four times as deep.
+    let shorter = format!("{}{}", &BUBBLE_N1[..30], &BUBBLE_N1[31..]);
+    let unitigs = format!(
+        ">SRRFAKE0_0 ka:f:100.0  L:+:1:+  L:+:2:+\n{BUBBLE_N0}\n\
+         >SRRFAKE0_1 ka:f:20.0   L:-:0:-  L:+:3:+\n{BUBBLE_N1}\n\
+         >SRRFAKE0_2 ka:f:80.0   L:-:0:-  L:+:3:+\n{shorter}\n\
+         >SRRFAKE0_3 ka:f:100.0  L:-:1:-  L:-:2:-\n{BUBBLE_N3}\n"
+    );
+    std::fs::write(
+        f.dir.join("cache").join("SRRFAKE0.unitigs.fa.zst"),
+        zstd::encode_all(unitigs.as_bytes(), 3).unwrap(),
+    )
+    .unwrap();
+    let out = f.cmd_ga("ga_replay", "cache", &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // The primary is the walked 20% allele, and nothing else in the row says so.
+    let recon = std::fs::read_to_string(f.dir.join("out").join("r.fasta")).unwrap();
+    assert_eq!(recon.lines().nth(1).unwrap(), BUBBLE_QUERY);
+    let row = f.row("SRRFAKE0");
+    assert_eq!(
+        (row["status"].as_str(), row["indels"].as_str(), row["min_vaf"].as_str(), row["mixed"].as_str()),
+        ("CLEAN_FULL_LENGTH", "None", "1.0000", "0"),
+        "{row:?}"
+    );
+    assert_eq!(
+        (row["majority_corrections"].as_str(), row["minority_sites"].as_str(), row["refused_indels"].as_str()),
+        ("0", "1", "-1:0.8000"),
+        "{row:?}"
+    );
+    let summary = f.summary();
+    assert!(summary.contains(r#""length_refused": 1"#), "{summary}");
+    assert!(summary.contains(r#""accessions_with_minority_sites": 1"#), "{summary}");
+
+    // The ordinary bubble is a substitution the consensus takes: nothing left, nothing refused.
+    let g = Fixture::bubble("refused-indel-control");
+    let out = g.cmd_ga("ga_replay", "cache", &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let row = g.row("SRRFAKE0");
+    assert_eq!(
+        (row["majority_corrections"].as_str(), row["minority_sites"].as_str(), row["refused_indels"].as_str()),
+        ("1", "0", "None"),
+        "{row:?}"
+    );
+}
+
 /// The flag must not depend on whether alternatives were asked for.
 ///
 /// `find_alts` must not return early when no variant output is wanted: under
@@ -2693,6 +2832,34 @@ fn the_merge_fixtures_are_what_the_walker_writes() {
     }
 }
 
+/// An indel ten bases from a gene end is outside the edge window and is judged like any
+/// other. Where a shift of one leaves most of those ten bases matching (the first bases of
+/// Zika NS5 here), the row used to start a column late instead: no indel, four substitutions
+/// that are not in the sample, and a frameshift published as a clean haplotype.
+#[test]
+fn an_indel_ten_bases_from_a_gene_end_is_reported_and_judged() {
+    let r = format!("GGGGGTGGAACAGGA{}", &cds(100)[3..]);
+    let m = r.len();
+    let deleted = without(&r, 10, 1);
+    let inserted = format!("{}T{}", &r[..m - 10], &r[m - 10..]);
+    let f = Fixture::samples(
+        "near-end-indel",
+        &[("gene", &r)],
+        &[("SRRWT", &r), ("SRRDEL", &deleted), ("SRRINS", &inserted)],
+    );
+    let (code, err) = f.run(&[]);
+    assert_eq!(code, 0, "{err}");
+    for (acc, indel) in [("SRRDEL", "11del".to_string()), ("SRRINS", format!("{}_{}insT", m - 10, m - 9))] {
+        let row = f.row(acc);
+        assert_eq!((row["status"].as_str(), row["indels"].as_str()), ("FLAGGED_FRAMESHIFT", indel.as_str()), "{acc}");
+        assert_eq!((row["grid_start"].as_str(), row["grid_end"].as_str()), ("0", m.to_string().as_str()), "{acc}");
+        assert_eq!(row["grid_pident"], "100.00", "{acc}: no substitution is invented");
+    }
+    let aln = records(&f.read("aln.fasta"));
+    assert_eq!(aln.len(), 2, "the reference row and the wild type: {aln:?}");
+    assert!(aln[1].0.contains("count=1 ") && aln[1].0.contains("tag=WT"), "{aln:?}");
+}
+
 /// The frame rule and the stop rule decide what is in the alignment, with the tiler's
 /// vocabulary and the tiler's escape flags.
 #[test]
@@ -2842,6 +3009,101 @@ fn rows_short_of_the_reference_leave_the_alignment_when_full_length_is_required(
     assert_eq!(f.run(&[]).0, 0, "and both rows are back without it");
 }
 
+/// An empty list is what `disassembler stratify --allow-empty` hands on for a cohort that came
+/// to nothing. It is an empty alignment like any other, not a refusal.
+#[test]
+fn an_empty_list_is_an_empty_alignment_and_exit_1_unless_allowed() {
+    let r = cds(100);
+    let f = Fixture::samples("empty-list", &[("gene", &r)], &[("SRRWT", &r)]);
+    let reference_only = format!(">REFERENCE_gene len=300 count=0 type=reference\n{r}\n");
+    for list in ["", "# nothing passed the bins\n\n"] {
+        std::fs::write(f.dir.join("accs.txt"), list).unwrap();
+        let (code, err) = f.run(&[]);
+        assert_eq!(code, 1, "{list:?}: {err}");
+        assert!(err.contains("no accessions were given") && err.contains("--allow-empty"), "{err}");
+        assert!(!err.contains("USAGE:"), "{err}");
+        assert_eq!(f.read("aln.fasta"), reference_only);
+        let s = f.summary();
+        for needle in ["\"status\": \"failed\"", "\"exit_code\": 1,", "\"n_requested\": 0}",
+                       "\"n_records\": 0,", "\"n_ok\": 0\n", "\"clean\": 0,"] {
+            assert!(s.contains(needle), "{needle}\n{s}");
+        }
+        assert!(!s.contains("\"error\": \""), "an empty cohort is not an error: {s}");
+
+        let (code, err) = f.run(&["--allow-empty"]);
+        assert_eq!(code, 0, "{list:?}: {err}");
+        assert_eq!(f.read("aln.fasta"), reference_only);
+        let s = f.summary();
+        assert!(s.contains("\"status\": \"failed\"") && s.contains("\"exit_code\": 0,"), "{s}");
+        assert_eq!(f.table().len(), 0, "the accession table is its header");
+    }
+    // Uncollapsed, the reference row carries no count, as for any cohort.
+    assert_eq!(f.run(&["--allow-empty", "--no-merge"]).0, 0);
+    assert_eq!(f.read("aln.fasta"), format!(">REFERENCE_gene len=300 type=reference\n{r}\n"));
+}
+
+/// A run that stops before it walks anything must not leave the summary of an earlier run
+/// at the same `-o` saying `ok`. The earlier alignment is left alone, as every tool leaves it.
+#[test]
+fn a_run_that_fails_before_walking_replaces_the_earlier_summary() {
+    let r = cds(100);
+    let f = Fixture::samples("stale-summary", &[("gene", &r)], &[("SRRWT", &r)]);
+    assert_eq!(f.run(&[]).0, 0);
+    assert!(f.summary().contains("\"status\": \"ok\""));
+    let aln = f.read("aln.fasta");
+
+    // The aligner is gone.
+    let out = f.cmd_ga("absent", "cache", &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    let s = f.summary();
+    for needle in ["\"status\": \"failed\"", "\"exit_code\": 127,", "\"error\": \"", "\"outputs\": [],",
+                   "\"n_requested\": 1}", "\"id\": \"gene\"", "\"grid\": \"gene\""] {
+        assert!(s.contains(needle), "{needle}\n{s}");
+    }
+    assert_eq!(f.read("aln.fasta"), aln, "the earlier alignment is not touched");
+
+    // The list holds something that is not an accession.
+    assert_eq!(f.run(&[]).0, 0);
+    std::fs::write(f.dir.join("accs.txt"), "SRRWT\n../../etc/passwd\n").unwrap();
+    let (code, err) = f.run(&[]);
+    assert_eq!(code, 1, "{err}");
+    let s = f.summary();
+    assert!(s.contains("\"status\": \"failed\"") && s.contains("\"exit_code\": 1,"), "{s}");
+    assert!(s.contains("\"error\": \"") && s.contains("passwd"), "{s}");
+
+    // --no-summary still writes none, and a usage error touches nothing.
+    let before = f.summary();
+    assert_eq!(f.run(&["--no-summary"]).0, 1);
+    assert_eq!(f.run(&["--genetic-code", "7"]).0, 2);
+    assert_eq!(f.summary(), before);
+}
+
+/// An output that cannot be written after the walk fails the run, and the summary, written
+/// last, says so: it does not list the output and does not call the run a success.
+#[test]
+fn an_output_that_cannot_be_written_is_a_failed_run_in_the_summary() {
+    if !std::path::Path::new("/dev/full").exists() {
+        eprintln!("SKIP: no /dev/full here");
+        return;
+    }
+    let r = cds(100);
+    let f = Fixture::samples("unwritable", &[("gene", &r)], &[("SRRWT", &r)]);
+    let (code, err) = f.run(&["--reconstructed", "/dev/full"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("write failed") && err.contains("/dev/full"), "{err}");
+    let s = f.summary();
+    for needle in ["\"status\": \"failed\"", "\"exit_code\": 1,", "\"n_ok\": 1,",
+                   "\"error\": \"cannot write /dev/full",
+                   // Every output but the one that failed.
+                   "\"outputs\": [\"alignment\", \"per_accession\", \"accession_table\", \"flagged\", \
+                    \"alts\", \"bubbles\", \"snv_table\", \"vcfs\"],"] {
+        assert!(s.contains(needle), "{needle}\n{s}");
+    }
+    // What could be written was, and the journal stays as the complete record.
+    assert_eq!(records(&f.read("aln.fasta")).len(), 2);
+    assert!(f.dir.join("out").join("aln.partial.fasta").is_file());
+}
+
 /// The run is judged on its one default output: an alignment with no rows is exit 1.
 #[test]
 fn an_alignment_emptied_by_the_clean_rules_is_exit_1_unless_allowed() {
@@ -2929,10 +3191,17 @@ fn a_reference_with_its_own_stops_is_refused() {
     assert!(err.contains("the grid reference gene has 1 in-frame stop codon(s)") && err.contains("codon(s) 30"), "{err}");
     assert!(err.contains("--non-coding"), "{err}");
     assert!(!err.contains("USAGE:"), "the command line was fine: {err}");
-    assert!(!f.dir.join("out").join("aln.summary.json").exists(), "nothing ran");
+    // Nothing ran, and the summary says why.
+    assert!(!f.dir.join("out").join("aln.fasta").exists());
+    let failed = f.summary();
+    for needle in ["\"status\": \"failed\"", "\"exit_code\": 1,", "\"n_ok\": 0,", "\"outputs\": [],",
+                   "\"error\": \"the grid reference gene has 1 in-frame stop codon(s)", "\"id\": \"gene\""] {
+        assert!(failed.contains(needle), "{needle}\n{failed}");
+    }
     let (code, err) = f.run(&["--genetic-code", "7"]);
     assert_eq!(code, 2);
     assert!(err.contains("unknown genetic code 7"), "{err}");
+    assert_eq!(f.summary(), failed, "a usage error touches nothing");
     assert_eq!(f.run(&["--genetic-code", "4"]).0, 0, "TGA is Trp there");
 }
 
@@ -3046,6 +3315,38 @@ fn a_rerun_with_fewer_outputs_removes_its_own_stale_files_only() {
     let third = f.cmd_default("ga_align", &[]).output().unwrap();
     assert_eq!(third.status.code(), Some(0));
     assert!(named.is_file(), "an explicitly named file is never a stale candidate");
+}
+
+/// The table an earlier run wrote can be the next run's input, and then it sits at the name
+/// of an output that was not asked for. It is the input, not a stale file.
+#[test]
+fn an_input_at_a_derived_name_is_not_removed_as_stale() {
+    let r = cds(100);
+    let f = Fixture::samples("input-not-stale", &[("gene", &r)], &[("SRRWT", &r)]);
+    let table = f.dir.join("out").join("aln.accessions.tsv");
+    let first = f.cmd_default("ga_align", &["--accession-table"]).output().unwrap();
+    assert_eq!(first.status.code(), Some(0), "{}", String::from_utf8_lossy(&first.stderr));
+    let before = std::fs::read(&table).unwrap();
+
+    // As `disassembler walk --input out/aln.accessions.tsv -o out/aln.fasta` hands it over.
+    let second = f.cmd_default("ga_align", &[]).env("DISASSEMBLER_WALK_INPUT", &table).output().unwrap();
+    assert_eq!(second.status.code(), Some(0), "{}", String::from_utf8_lossy(&second.stderr));
+    assert_eq!(std::fs::read(&table).unwrap(), before, "the input is still there");
+    // Through another name for it, too.
+    let link = f.dir.join("cohort.tsv");
+    std::os::unix::fs::symlink(&table, &link).unwrap();
+    let third = f.cmd_default("ga_align", &[]).env("DISASSEMBLER_WALK_INPUT", &link).output().unwrap();
+    assert_eq!(third.status.code(), Some(0));
+    assert_eq!(std::fs::read(&table).unwrap(), before);
+    // Asked to write the table there, the run is refused and the table is untouched.
+    let fourth = f.cmd_default("ga_align", &["--accession-table"]).env("DISASSEMBLER_WALK_INPUT", &link).output().unwrap();
+    assert_eq!(fourth.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&fourth.stderr).contains("would overwrite the input"));
+    assert_eq!(std::fs::read(&table).unwrap(), before);
+    // With no such claim on it, it is an earlier run's file and goes, as before.
+    let fifth = f.cmd_default("ga_align", &[]).output().unwrap();
+    assert_eq!(fifth.status.code(), Some(0));
+    assert!(!table.exists());
 }
 
 /// The 0.1.x output flags are refused by name, and `-o` no longer means a directory.

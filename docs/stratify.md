@@ -52,7 +52,9 @@ produces one JSON file per shard; a merged result is one file of the same shape.
 give the merged file, repeat `--input` for several shard files, or give a directory, whose
 regular, non-hidden files are all read as shards. Several inputs are only read together when all of them are kmindex JSON.
 Both of kmindex's hit shapes are read: `--format json` writes the containment ratio directly,
-and `--format json_vec` writes `{"R": ratio, "P": [positions]}` for the same hit. A hit whose
+and `--format json_vec` writes `{"R": ratio, "P": [positions]}` for the same hit. A JSON
+object of any other shape is refused, naming the level that is not a kmindex one: a flat
+`{accession: score}` file is not read, and neither is one of this suite's own summaries. A hit whose
 value is neither is counted and warned about, and if no numeric hit was read at all the run
 fails rather than reporting an empty cohort. An accession found in several shards keeps its
 best score, and a hit scoring exactly 0 is not a hit.
@@ -112,8 +114,11 @@ downloading anything.
 
 `--filtered-table` is how one subset reaches both engines. The file is a LexicMap table like
 the one it was cut from, so `tile --input` tiles it and `walk --input` walks its accessions.
-It reads the input a second time, so the input cannot be standard input, and it applies only
-to a LexicMap table. Give it a path (`--filtered-table rows.tsv`) to write somewhere else.
+It reads the input a second time, so the input cannot be standard input or a pipe, and it
+applies only to a LexicMap table. Give it a path (`--filtered-table rows.tsv`) to write somewhere else.
+A filtered table can be the input of a later `stratify` run under the same `-o`: a file the
+run reads is never removed as an earlier run's output, and asking to write the table over it
+is a usage error.
 
 The summary records what the input was recognised as (`inputs.format`), the records or queries
 it held (`inputs.records`), the bins as given (`settings`), and per bin the requested,
@@ -136,7 +141,7 @@ available and selected counts (`cohort.bins`). It holds no accession lists: the 
 | `--target <NAME>` | all, with each accession's best score | keep one kmindex record, or one LexicMap query |
 | `-o, --output <FILE>` | | the accession list |
 | `--no-summary` | off | do not write the summary |
-| `--allow-empty` | off | exit 0 when the list is empty |
+| `--allow-empty` | off | exit 0 when the list is empty. `walk` reads the empty list as an empty cohort |
 | `--filtered-table [<FILE>]` | `<-o stem>.filtered.tsv` | for a LexicMap table: the rows of the chosen accessions |
 | `--bin <LO:HI:N>` | none: every accession | sample up to N accessions with a score in `[LO, HI)`; repeatable. `--score-bin` is the 0.1.x spelling and still works |
 | `--column <NAME>` | the kmindex score, or `qcovGnm` | the column to bin on |

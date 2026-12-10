@@ -18,9 +18,9 @@ pub const COLUMNS: &[&str] = &[
     "two_allele_sites", "grid_start", "grid_end", "grid_cov", "grid_pident", "aln_mode",
     "indels", "n_stops", "stop_codons", "frameshift", "ins_bases", "internal_gap_runs",
     "split_codons", "alts", "snv_sites", "bubbles", "n_unitigs", "n_anchors", "subgraph_nodes",
-    "provisional", "prune", "bias_uncorrected", "majority_corrections", "depth_saturated",
-    "abundance_missing", "candidates", "seq_sha256", "source", "bytes", "sha256", "etag",
-    "revalidated", "detail",
+    "provisional", "prune", "bias_uncorrected", "majority_corrections", "minority_sites",
+    "refused_indels", "depth_saturated", "abundance_missing", "candidates", "seq_sha256",
+    "source", "bytes", "sha256", "etag", "revalidated", "detail",
 ];
 
 pub fn header() -> String {
@@ -94,6 +94,9 @@ fn row(r: &AccessionResult, rank: Option<u32>, grid: Option<&GridRef>) -> Vec<St
     c.push(r.prune.as_ref().map_or_else(blank, |p| p.result.as_str().to_string()));
     c.push(flag(r.prune.as_ref().is_some_and(|p| p.result.is_refusal())));
     c.push(r.majority_corrections.to_string());
+    // What the consensus looked at and left: the forks, and the indel alleles among them.
+    c.push(r.majority.left.total().to_string());
+    c.push(listed(&r.majority.refused_indels.iter().map(|e| e.notation()).collect::<Vec<_>>()));
     c.push(flag(r.depth_saturated));
     c.push(r.abundance_missing.to_string());
     // Each reference tried, in a multi-reference run: `id:ref_cov:pident`, the winner first.
@@ -164,6 +167,24 @@ mod tests {
         assert_eq!(header().split('\t').count(), COLUMNS.len());
         assert!(header().starts_with("accession\toutcome\tstatus\thaplotype_id\t"));
         assert!(header().ends_with("\tdetail"));
+    }
+
+    #[test]
+    fn what_the_consensus_left_is_in_the_row() {
+        use crate::types::{MinorityLeft, RefusedIndel};
+        let mut r = AccessionResult::empty(0, "SRR3".into(), Outcome::NoAnchors, None);
+        let at = |cells: &[String], name: &str| {
+            cells[COLUMNS.iter().position(|c| *c == name).unwrap()].clone()
+        };
+        let cells = row(&r, None, None);
+        assert_eq!((at(&cells, "minority_sites"), at(&cells, "refused_indels")), ("0".into(), "None".into()));
+        r.majority.left = MinorityLeft { exempt_minority: 2, length_refused: 1, ..MinorityLeft::default() };
+        r.majority.refused_indels =
+            vec![RefusedIndel { delta: -1, vaf: 0.8 }, RefusedIndel { delta: 2, vaf: 0.6125 }];
+        let cells = row(&r, None, None);
+        assert_eq!(at(&cells, "minority_sites"), "3");
+        assert_eq!(at(&cells, "refused_indels"), "-1:0.8000,+2:0.6125");
+        assert!(header().contains("\tmajority_corrections\tminority_sites\trefused_indels\tdepth_saturated\t"));
     }
 
     #[test]

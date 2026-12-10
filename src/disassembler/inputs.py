@@ -44,6 +44,12 @@ class Unrecognised(ValueError):
     """The input is none of the kinds this suite reads."""
 
 
+class Empty(ValueError):
+    """The one input given holds no line that is not blank or a comment, so it has no kind.
+    `walk` reads it as an empty accession list, which is what `stratify --allow-empty`
+    writes; an empty file among several is a truncated shard and stays a plain error."""
+
+
 @dataclass
 class Cohort:
     kind: str
@@ -127,19 +133,39 @@ def safe_target_name(raw):
     return None if not name or name in (".", "..") else name
 
 
+KMINDEX_SHAPE = "a kmindex result is {index: {record: {accession: score}}}"
+
+
+def _json_kind(value) -> str:
+    return {dict: "an object", list: "a list", str: "a string", bool: "a boolean",
+            type(None): "null"}.get(type(value), "a number")
+
+
 def merge_kmindex(payload: dict, per_target) -> tuple:
     """Fold one kmindex result into `per_target` (record -> {accession: best score}).
 
     Reads `{index: {record: {accession: ratio}}}` and the `json_vec` form, where the ratio is
     `{"R": ratio, "P": [...]}`. Returns `(unusable record names, non-numeric hits, hits)`.
+    Raises ValueError for any other JSON object: a level that is not an object was skipped
+    once, so a summary or a flat `{accession: score}` file was read as a result with no hits,
+    or with its key names as accessions.
     """
+    if "schema" in payload and isinstance(payload.get("tool"), dict):
+        raise ValueError(f"this is the summary of a disassembler "
+                         f"{payload['tool'].get('name', '')} run, not a kmindex result".replace("  ", " "))
     n_bad_target = n_unparsed = n_hits = 0
-    for _index, records in payload.items():
+    for index, records in payload.items():
         if not isinstance(records, dict):
-            continue
+            flat = (" A flat {accession: score} object is not read."
+                    if isinstance(records, (int, float)) and not isinstance(records, bool)
+                    else "")
+            raise ValueError(f"not a kmindex result: {index!r} holds {_json_kind(records)}, "
+                             f"not the records of an index; {KMINDEX_SHAPE}.{flat}")
         for name, hits in records.items():
             if not isinstance(hits, dict):
-                continue
+                raise ValueError(f"not a kmindex result: {name!r} under {index!r} holds "
+                                 f"{_json_kind(hits)}, not the hits of a record; "
+                                 f"{KMINDEX_SHAPE}")
             target = safe_target_name(name)
             if target is None:
                 n_bad_target += 1
@@ -179,7 +205,10 @@ def _read_kmindex(texts, sources, target) -> Cohort:
         if not payload:
             n_empty += 1
             continue
-        bad, unparsed, hits = merge_kmindex(payload, per_target)
+        try:
+            bad, unparsed, hits = merge_kmindex(payload, per_target)
+        except ValueError as e:
+            raise ValueError(f"{src}: {e}") from None
         n_bad, n_unparsed, n_hits = n_bad + bad, n_unparsed + unparsed, n_hits + hits
     if n_unparsed and not any(per_target.values()):
         raise ValueError(
@@ -316,7 +345,7 @@ def read(paths, column: str | None = None, target: str | None = None) -> Cohort:
         with _open(src) as fh:
             n, first = _first_content_line(fh)
             if not first:
-                raise ValueError(f"{src}: the file is empty")
+                raise (Empty if len(sources) == 1 else ValueError)(f"{src}: the file is empty")
             try:
                 kind = sniff(first)
             except Unrecognised as e:

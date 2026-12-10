@@ -37,7 +37,7 @@ pub fn realign(primary: &[u8], grid: &GridRef, nt: Placement) -> Placement {
 
     let first = ((a0 + lead) as i64 - p0 as i64).max(0) as usize / 3;
     let last = (nt.span.1 as usize / 3).max(first);
-    let ends = Ends::near(first, last, CODON_SLACK, grid.aa.len());
+    let ends = Ends::anchored(first, last, CODON_SLACK, grid.aa.len());
     let ties = Ties { codon: false, gap_first: true };
     let Ok(Some(path)) = gotoh::fit(&residues, &grid.aa, &Protein, ends, ties, ALIGN_BUDGET) else {
         return fallback(nt);

@@ -78,19 +78,32 @@ impl Scoring for Protein {
 pub struct Ends {
     pub start: (usize, usize),
     pub end: (usize, usize),
+    /// Where the alignment is already known to start and stop. Entering or leaving any other
+    /// column in range costs a gap of the columns between: an end is free to move only at
+    /// the price of the indel it would otherwise stand in for.
+    pub anchor: Option<(usize, usize)>,
 }
 
 impl Ends {
     /// Anywhere.
     pub fn free(ref_len: usize) -> Self {
-        Ends { start: (0, ref_len), end: (0, ref_len) }
+        Ends { start: (0, ref_len), end: (0, ref_len), anchor: None }
     }
 
-    /// Within `slack` of `[from, to)`.
+    /// Within `slack` of `[from, to)`, at no cost.
     pub fn near(from: usize, to: usize, slack: usize, ref_len: usize) -> Self {
         let lo = |x: usize| x.saturating_sub(slack).min(ref_len);
         let hi = |x: usize| (x + slack).min(ref_len);
-        Ends { start: (lo(from), hi(from)), end: (lo(to), hi(to)) }
+        Ends { start: (lo(from), hi(from)), end: (lo(to), hi(to)), anchor: None }
+    }
+
+    /// Within `slack` of `[from, to)`, anchored there.
+    ///
+    /// With free ends a gap `d` columns from an end competes with moving that end and
+    /// mismatching the `d` bases instead, which costs nothing for the columns given up. Near
+    /// an end the mismatches win, and an indel is published as substitutions.
+    pub fn anchored(from: usize, to: usize, slack: usize, ref_len: usize) -> Self {
+        Ends { anchor: Some((from.min(ref_len), to.min(ref_len))), ..Self::near(from, to, slack, ref_len) }
     }
 }
 
@@ -166,6 +179,13 @@ fn outside_bound<S: Scoring>(sorted_best: &[i64], total: i64, s: &S, b: usize) -
 fn fill<S: Scoring>(q: &[u8], r: &[u8], s: &S, ends: Ends, ties: Ties, shape: Shape, budget: usize) -> Result<Filled, Refused> {
     let (n, m) = (q.len(), r.len());
     let (open, ext) = (s.open(), s.extend());
+    // What an end at column `j` costs when it is anchored at `at`.
+    let moved = |j: usize, at: Option<usize>| -> i32 {
+        match at {
+            Some(a) if a != j => open + a.abs_diff(j) as i32 * ext,
+            _ => 0,
+        }
+    };
     let width = match shape {
         Shape::Band { width, .. } => width,
         Shape::Full => m + 1,
@@ -209,7 +229,7 @@ fn fill<S: Scoring>(q: &[u8], r: &[u8], s: &S, ends: Ends, ties: Ties, shape: Sh
     if lo0 <= hi0 {
         for j in lo0..=hi0 {
             if inside(0, j) && j >= ends.start.0 && j <= ends.start.1 {
-                prev[0][slot(0, j)] = 0;
+                prev[0][slot(0, j)] = -moved(j, ends.anchor.map(|a| a.0));
             }
         }
     }
@@ -303,9 +323,10 @@ fn fill<S: Scoring>(q: &[u8], r: &[u8], s: &S, ends: Ends, ties: Ties, shape: Sh
                 continue;
             }
             let k = slot(n, j);
+            let cost = moved(j, ends.anchor.map(|a| a.1));
             for (v, state) in [(prev[0][k], FROM_M), (prev[1][k], FROM_I)] {
-                if v > NEG / 2 && best.is_none_or(|(b, _, _)| v > b) {
-                    best = Some((v, j, state));
+                if v > NEG / 2 && best.is_none_or(|(b, _, _)| v - cost > b) {
+                    best = Some((v - cost, j, state));
                 }
             }
         }
@@ -566,6 +587,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_anchored_end_moves_for_the_price_of_a_gap() {
+        // GGGGGTGGAA[C]AGG: with the C gone, starting one column late mismatches 4 bases
+        // (-12) where the gap costs 13.
+        let mut rng = Rng(16);
+        let mut r = b"GGGGGTGGAACAGGA".to_vec();
+        r.extend(rng.dna(285));
+        let mut q = r.clone();
+        q.remove(10);
+        let free = nt(&q, &r, Ends::near(0, 300, 10, 300), Ties::default());
+        assert_eq!((ops(&free), free.ref_start, free.score), ("299=".to_string(), 1, 299 - 4 * 3));
+        let held = nt(&q, &r, Ends::anchored(0, 300, 10, 300), Ties::default());
+        assert_eq!((ops(&held), held.ref_start, held.score), ("10=1D289=".to_string(), 0, 299 - 13));
+        // A query that does start late pays once and is not given a deletion for it.
+        let late = nt(&r[7..295], &r, Ends::anchored(0, 300, 10, 300), Ties::default());
+        assert_eq!((ops(&late), late.ref_start, late.ref_end), ("288=".to_string(), 7, 295));
+        assert_eq!(late.score, 288 - (12 + 7) - (12 + 5));
+        // And one that reaches further than the anchor, the same.
+        let early = nt(&r[..300], &r, Ends::anchored(4, 300, 10, 300), Ties::default());
+        assert_eq!((ops(&early), early.ref_start, early.score), ("300=".to_string(), 0, 300 - 16));
+    }
+
+    #[test]
     fn the_band_gives_the_full_matrix_answer_on_random_pairs() {
         let mut rng = Rng(7);
         for case in 0..300 {
@@ -582,7 +625,7 @@ pub(crate) mod tests {
             let subs = rng.below(40);
             let q = mutate(&mut rng, &r[a..b], subs, &indels);
             let ties = Ties { codon: case % 2 == 0, gap_first: false };
-            for ends in [Ends::free(m), Ends::near(a, b, 10, m)] {
+            for ends in [Ends::free(m), Ends::near(a, b, 10, m), Ends::anchored(a, b, 10, m)] {
                 let full = fit_full(&q, &r, &Nucleotide, ends, ties, BUDGET).unwrap();
                 let band = fit(&q, &r, &Nucleotide, ends, ties, BUDGET).unwrap();
                 match (full, band) {
@@ -640,7 +683,7 @@ pub(crate) mod tests {
     #[test]
     fn ends_that_admit_nothing_give_none() {
         let r = Rng(11).dna(100);
-        let ends = Ends { start: (90, 100), end: (0, 10) };
+        let ends = Ends { start: (90, 100), end: (0, 10), anchor: None };
         assert_eq!(fit(&r[..50], &r, &Nucleotide, ends, Ties::default(), BUDGET).unwrap(), None);
     }
 

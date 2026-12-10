@@ -25,11 +25,11 @@ reference nor `-o`). A flag that takes a value accepts `--flag VALUE` and `--fla
 
 | flag | default | meaning |
 |---|---|---|
-| `-r, --ref <FASTA>` | | reference CDS, plain or gzipped; repeatable, and a file may hold several records. With two or more, each accession is reconstructed against the one that fits it best (see [Several references](walker.md#several-references)). `-q` and `--query` are the 0.1.x spellings and still work |
-| `-i, --input <FILE>` | | file with one accession per line, plain or gzipped; a repeated accession is processed once. Lowercase SRA accessions are read as the accessions they spell, counted and warned about once for the file. Through `disassembler walk` this also takes a kmindex JSON, a LexicMap table or any table with an `accession` column (see [Running it](walker.md#running-it)). `-l` and `--accession-list` still work. Give `--input` or `-a`, not both |
+| `-r, --ref <FASTA>` | | reference CDS, plain or gzipped, with any line ends and with or without a byte-order mark; repeatable, and a file may hold several records. With two or more, each accession is reconstructed against the one that fits it best (see [Several references](walker.md#several-references)). `-q` and `--query` are the 0.1.x spellings and still work |
+| `-i, --input <FILE>` | | file with one accession per line, plain or gzipped; a repeated accession is processed once. A list saved by Excel or a Windows editor is read as it is: a byte-order mark is dropped, and LF, CRLF and lone CR all end a line. Lowercase SRA accessions are read as the accessions they spell, counted and warned about once for the file. Through `disassembler walk` this also takes a kmindex JSON, a LexicMap table or any table with an `accession` column (see [Running it](walker.md#running-it)). `-l` and `--accession-list` still work. Give `--input` or `-a`, not both. An input that names no accession (an empty list, which `stratify --allow-empty` writes; a result with no hits) is an empty cohort, not a refusal: the alignment is the reference row alone, and the run exits 1 unless `--allow-empty` is set |
 | `-a, --accession <ACC>` | | one SRA accession, at most 64 characters. One given in lowercase is read as the accession it spells and the run says so; Logan's bucket is case-sensitive, so `srr8209082` fetched as written is a 404, which would be reported as `no_logan_data` for a run Logan has |
 | `--grid-ref <ID>` | the first reference record | the reference whose coordinates the alignment, the SNV table and the VCFs use, and that the clean rules read |
-| `--walker-bin <PATH>` | discovered | `disassembler walk` only: the `logan-walker` executable (`$DISASSEMBLER_WALKER_BIN`, then `PATH`, then this checkout) |
+| `--walker-bin <PATH>` | discovered | `disassembler walk` only: the `logan-walker` executable (`$DISASSEMBLER_WALKER_BIN`, then `PATH`, then this checkout). A path named here or in the variable is used or reported missing; nothing else is tried |
 
 ### Output
 
@@ -52,7 +52,10 @@ Each of the bracketed flags is written only when asked for. Given alone it write
 shown, derived from `-o` by replacing its final extension; given a path it writes there. The
 value is the next argument unless that starts with `-`, so a flag is never swallowed as a
 path; a path that does start with `-` needs the `=` form. Two outputs on one path, or an
-output over an input, is a usage error.
+output over an input, is a usage error. Paths are compared as the files they name, so an
+input reached through a symlink is still the input, and the two journal names
+(`<stem>.partial.fasta`, `<stem>.journal.jsonl`) count as outputs: a file there is removed
+when the run finishes.
 
 ### Alignment and clean rules
 
@@ -75,8 +78,8 @@ output over an input, is a usage error.
 | `--max-size-mb <N>` | `4096` | refuse accessions above this compressed size. See [Choosing the size cap](walker.md#choosing-the-size-cap) |
 | `--max-subgraph-nodes <N>` | `1000000` (`0` = off) | refuse an accession whose anchor neighbourhood exceeds this many unitigs, as `subgraph_too_large`. Everything after extraction is proportional to the neighbourhood, so this, and not `--max-size-mb`, is what bounds memory once the gene is found (see [Memory](#memory)) |
 | `--spool-dir <DIR>` | `--unitigs-cache` when set, else the system temp directory | where a download, and the adjacency past 4 MiB, go. Deliberately not `--scratch-dir`, which is tmpfs by default, where spilling moves bytes from one part of RAM to another. An accession whose spool will not fit the free space here is skipped as `too_large`, from its real size rather than from `--max-size-mb` (see [Disk](#disk)) |
-| `--fetch-workers <N>` | `8` | parallel S3 downloads (bandwidth saturates around 8); at least 1 |
-| `--fetch-attempts <N>` | `6` | failed attempts per accession before it is given up. 408, 429, 5xx and transport errors are retried with a jittered exponential backoff (1, 2, 4 ... seconds, capped at 60) and `Retry-After` is honoured; an attempt that transferred real data before the connection dropped resumes and does not count as a failure |
+| `--fetch-workers <N>` | as `-w`, at most `8` | parallel S3 downloads. It follows `-w`, so a job given two slots opens two downloads, and stops at 8, where the bucket's bandwidth saturates. Give it to set it apart from `-w`; at least 1 |
+| `--fetch-attempts <N>` | `6` | failed attempts per accession before it is given up. 408, 429, 5xx and transport errors are retried with a jittered exponential backoff (1, 2, 4 ... seconds, capped at 60) and `Retry-After` is honoured; an attempt that transferred real data before the connection dropped resumes and does not count as a failure. When nothing answers at all the run stops fetching (see [When the bucket does not answer](#when-the-bucket-does-not-answer)) |
 | `--fetch-timeout <SECS>` | `300` | budget for one fetch attempt, connect and body included. An interrupted transfer resumes from where it stopped, so this bounds how long a stalled connection goes unnoticed, not how long an accession may take |
 | `-w, --workers <N>` | `8` | compute workers (see [Memory](#memory) before raising); at least 1 |
 | `-t, --threads <N>` | `1` | threads per GraphAligner call; above 1 is not reproducible |
@@ -155,8 +158,9 @@ Every file is written at its final path only once it is complete, so an interrup
 no truncated output. A rerun that asks for fewer outputs removes what the earlier run left at
 the derived names it is not writing this time, and says so, rather than leaving them beside
 fresh results; a table is removed only when it carries the walker's own header, a file at a
-path you named yourself is never removed, and a `<ACC>.vcf` this walker did not write is never
-removed or overwritten. The summary is written even when another output fails: every writer
+path you named yourself is never removed, a file this run read is never removed (the table one
+run wrote can be the next run's `--input`), and a `<ACC>.vcf` this walker did not write is
+never removed or overwritten. The summary is written even when another output fails: every writer
 is attempted and the first error is returned at the end.
 
 The output locations are checked before the cohort starts, so an `-o` that cannot be written
@@ -225,6 +229,8 @@ comma-separated and reads `None` when empty; a cell that does not apply is empty
 | `prune` | how the pruning pass ended: `applied`, `nothing_to_remove`, `would_empty`, `refused_shorter_span`, `refused_no_haplotype`, `refused_trimmed` or `refused_error`; empty when it did not run |
 | `bias_uncorrected` | 1 when the prune ran and its result was thrown away, so the first-pass route stands |
 | `majority_corrections` | sites where the primary was moved onto the majority allele |
+| `minority_sites` | forks where a move onto a more abundant allele was considered and not made, so the primary keeps the rarer one. The summary's `discards.minority_sites` gives the reasons |
+| `refused_indels` | the indel alleles among those: each one that holds more of its fork than the allele the primary carries, as `<length change>:<share of the fork>` (`-1:0.8000`). See [What the primary is](walker.md#what-the-primary-is) |
 | `depth_saturated` | 1 when a unitig of the neighbourhood sits at Logan's `ka:f` ceiling (see [Logan unitig files](#logan-unitig-files)) |
 | `abundance_missing` | records of the unitig file that carried no abundance |
 | `candidates` | with several references, each one tried, as `id:ref_cov:pident`, the winner first |
@@ -287,11 +293,19 @@ the walker.
 - `run.outputs` lists which files this run wrote. `run.n_ok` counts accessions in the
   alignment; `cohort.reconstructed` counts reconstructions, which is what 0.1.x called
   success.
+- `run.error` is there only when the run failed as a whole, and then `status` is `failed`
+  whatever was found. Two things do that. A run that stops before it walks anything (a
+  refused reference, an unusable list, no GraphAligner) writes a summary with what it had
+  read, so the summary of an earlier run at the same `-o` does not go on saying `ok`; the
+  earlier alignment is not touched. And an output that could not be written after the walk
+  (a full disk, say) is left out of `run.outputs`, with `exit_code` 1; the journal files
+  stay, as the complete record. A usage error (exit 2) writes nothing.
 - `discards.accessions` puts every accession that is not in the alignment in exactly one
   reason, `unplaced`, `flagged_frameshift` and `flagged_premature_stops` among them.
   `clean_partial` is the rows `--require-full-length` left out, and 0 without that flag.
   `discards.alleles` counts why alternative alleles were rejected, and
-  `discards.minority_sites` why a fork on the published route still carries the rarer allele.
+  `discards.minority_sites` why a fork on the published route still carries the rarer allele
+  (per accession: the `minority_sites` and `refused_indels` columns of the accession table).
 - `cohort` carries the clean count, the distinct haplotypes, the wild-type count and fraction,
   the entropy, coverage and identity quantiles, and the counts of provisional, mixed and
   bias-uncorrected accessions. Under `--no-merge` the two numbers only a collapse knows,
@@ -389,9 +403,9 @@ exit code above zero:
 | exit | when |
 |---|---|
 | `0` | no accession errored, and either the alignment holds at least one row or `--allow-empty` is set |
-| `1` | the alignment is empty: nothing was found, or what was found was flagged, unplaced or short of full length, and `--allow-empty` is not set; or some accessions found nothing and the rest errored. Also an input that could not be read, a refused reference, or an I/O error |
+| `1` | the alignment is empty: no accession was given, nothing was found, or what was found was flagged, unplaced or short of full length, and `--allow-empty` is not set; or some accessions found nothing and the rest errored. Also an input that could not be read, a refused reference, or an I/O error |
 | `2` | the command line could not be understood |
-| `3` | every accession errored. The run did not work, so `--allow-empty` does not apply |
+| `3` | every accession errored. The run did not work, so `--allow-empty` does not apply. A run with no network ends this way, after its first batch of accessions (see [When the bucket does not answer](#when-the-bucket-does-not-answer)) |
 | `4` | the alignment was written with at least one row, and at least one accession errored |
 | `127` | a required program is missing or too old: GraphAligner missing or failing to start, or, through `disassembler walk`, a `logan-walker` that is missing or older than this command line |
 
@@ -445,7 +459,7 @@ enough to build a graph many times its compressed size cannot exceed what the ru
 The arrays grow by doubling and are measured periodically, so the refusal lands within one
 doubling of the budget rather than exactly on it, which is why the line says "up to".
 
-To contain a run, lower `-w` and `--fetch-workers`; they multiply. Excluded from the bound:
+To contain a run, lower `-w`; `--fetch-workers` follows it unless it is given. Excluded from the bound:
 GraphAligner, the scratch GFA and the output buffers. Placing a primary on the grid has its own
 ceiling, 256 MiB for one alignment, past which the accession is `unplaced` rather than
 aligned.
@@ -622,3 +636,28 @@ unversioned and mutable, so each run records what it read: see
 [`notes/contigs_vs_unitigs.md`](notes/contigs_vs_unitigs.md) explains why the walker uses
 unitigs rather than Logan's assembled contigs. The default `-k 21` comes from the simulation in
 [`../bench/simulated_kmer_sensitivity/`](../bench/simulated_kmer_sensitivity/README.md).
+
+### When the bucket does not answer
+
+A run that cannot reach the bucket stops fetching, so it does not spend every accession's
+attempts first (half a minute for each batch of fetch workers, which is hours for a cohort of
+thousands). The rule:
+
+- An accession is *unreached* when it was given up and none of its attempts got a response. A
+  response of any status counts as an answer, a 5xx included, so one object the bucket cannot
+  serve is never taken for an outage.
+- Fetching stops once as many accessions in a row as there are fetch workers (at least two)
+  were unreached, and the bucket has either not answered at all in this run or not for ten
+  minutes.
+
+The walker says so once on stderr (`the Logan bucket has not answered in this run: ...`) and
+makes no further request. Each accession it did not try is an `error` row in the accession
+table whose `detail` reads `not fetched`, so the run exits 3, or 4 when something was already
+in the alignment. Accessions already in `--unitigs-cache` are still walked, and `--revalidate`
+reports `unavailable` for them.
+
+So a job with no outbound network ends after its first batch: at the default
+`--fetch-attempts`, in under a minute where connections are refused and in two to three where
+they hang until they time out. An outage in the middle of a long run costs the accessions it
+hit and nothing more unless it lasts ten minutes. A run that stopped is rerun from the same
+list; with `--unitigs-cache`, what it had fetched is not fetched again.

@@ -12,6 +12,10 @@ Resolution order, in both cases:
   3. `PATH`.
   4. In-tree build under the repo root, discovered by walking up from this file.
 
+A path that was named, by the flag or by the variable, is used or reported missing: it
+never falls back to another binary, which would run a different build than the one asked for
+and say nothing.
+
 Returns a runnable path or None. `Path.is_file()` accepted files without the execute
 bit and let the run die deep in subprocess with a bare PermissionError; `os.access(...,
 X_OK)` is the same check `shutil.which` uses on PATH entries.
@@ -44,26 +48,33 @@ def _from_path(name: str) -> str | None:
     return shutil.which(name)
 
 
+def _named(tool: str, explicit) -> tuple:
+    """`(path, how it was named)` when the flag or the variable names a binary, else None."""
+    t = TOOLS[tool]
+    if explicit:
+        return str(explicit), t["flag"]
+    if os.environ.get(t["env"]):
+        return os.environ[t["env"]], f"${t['env']}"
+    return None
+
+
+def _resolve(tool: str, explicit, in_tree: Path) -> str | None:
+    named = _named(tool, explicit)
+    if named:
+        return _executable(named[0])
+    return _from_path(TOOLS[tool]["file"]) or _executable(in_tree)
+
+
 def resolve_walker(explicit: str | None = None) -> str | None:
     """Locate `logan-walker`. See module docstring for resolution order."""
-    return (
-        _executable(explicit)
-        or _executable(os.environ.get("DISASSEMBLER_WALKER_BIN"))
-        or _from_path("logan-walker")
-        or _executable(_repo_root() / "walker" / "target" / "release" / "logan-walker")
-    )
+    return _resolve("walker", explicit,
+                    _repo_root() / "walker" / "target" / "release" / "logan-walker")
 
 
 def resolve_sieve(explicit: str | None = None) -> str | None:
     """Locate `l1_pipeline_serial`. See module docstring for resolution order."""
-    return (
-        _executable(explicit)
-        or _executable(os.environ.get("DISASSEMBLER_SIEVE_BIN"))
-        or _from_path("l1_pipeline_serial")
-        or _executable(
-            _repo_root() / "extern" / "kmer-diversity-sieve" / "l1_pipeline_serial"
-        )
-    )
+    return _resolve("sieve", explicit,
+                    _repo_root() / "extern" / "kmer-diversity-sieve" / "l1_pipeline_serial")
 
 
 # What each tool is called, where it comes from, and how to build it. The four sites that
@@ -95,9 +106,14 @@ class ToolNotFound(RuntimeError):
     """A required external binary could not be resolved. Exit 127, as a shell would."""
 
 
-def not_found_message(tool: str) -> str:
-    """One message naming the file, the resolution order, and how to get it."""
+def not_found_message(tool: str, explicit: str | None = None) -> str:
+    """One message naming the file, the resolution order, and how to get it; or, when a
+    path was named, that path and how it was named."""
     t = TOOLS[tool]
+    named = _named(tool, explicit)
+    if named and not _executable(named[0]):
+        return (f"{named[0]} (given as {named[1]}) is not an executable file, so no "
+                f"{t['file']} was run. Nothing else is tried when a path is named.")
     return (
         f"{t['file']} not found. It is looked for as {t['flag']}, then "
         f"${t['env']}, then on PATH, then in this checkout. Build it "

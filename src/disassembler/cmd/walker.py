@@ -53,7 +53,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
 def _resolved_or_report(walker_bin: str | None) -> str | None:
     resolved = resolve_walker(walker_bin)
     if not resolved:
-        helptext.fail("walk", not_found_message("walker"), EX_TOOL_NOT_FOUND)
+        helptext.fail("walk", not_found_message("walker", walker_bin), EX_TOOL_NOT_FOUND)
         return None
     # A binary that exists is not enough: an older walker has another command line.
     err = walker_version_error(resolved)
@@ -112,8 +112,15 @@ def take_flag(argv: list, names) -> tuple:
 
 def resolved_list(given: list):
     """The accessions of a discovery output, or None when `given` is one bare list the binary
-    can read itself. Prints what was recognised. Raises ValueError or OSError."""
-    cohort = inputs.read(given)
+    can read itself. An input that names none is an empty list, not an error. Prints what was
+    recognised. Raises ValueError or OSError."""
+    try:
+        cohort = inputs.read(given)
+    except inputs.Empty:
+        # What `stratify --allow-empty` writes for a cohort that came to nothing. The walker
+        # decides what an empty cohort is worth, by its own --allow-empty.
+        print(f"[walk] input: {given[0]} is empty: 0 accessions", file=sys.stderr, flush=True)
+        return []
     print(f"[walk] {inputs.describe(cohort)}", file=sys.stderr, flush=True)
     for note in cohort.notes:
         print(f"[warn] {note}.", file=sys.stderr)
@@ -123,8 +130,7 @@ def resolved_list(given: list):
     if cohort.kind == inputs.ACCESSION_LIST and given != ["-"]:
         return None
     if not cohort.accessions:
-        raise ValueError(f"{', '.join(given)}: the {inputs.LABEL[cohort.kind]} names no "
-                         f"accessions")
+        return []
     bad = [a for a in cohort.accessions if not inputs.ACCESSION.match(a)]
     if bad:
         shown = ", ".join(repr(a[:60]) for a in bad[:3]) + (", ..." if len(bad) > 3 else "")

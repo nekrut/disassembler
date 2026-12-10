@@ -24,6 +24,7 @@ from disassembler import helptext
 from disassembler import inputs
 from disassembler import outputs
 from disassembler import summary as summary_io
+from disassembler.textio import rereadable
 
 OPTIONAL = {"filtered_table": ("filtered", "tsv")}
 
@@ -193,9 +194,10 @@ def run(args) -> int:
         if cohort.kind != inputs.LEXICMAP_TABLE:
             return fail(f"--filtered-table needs a LexicMap table; the input is a "
                         f"{inputs.LABEL[cohort.kind]}", outputs.EX_USAGE, cohort=cohort)
-        if args.input == ["-"]:
-            return fail("--filtered-table reads the table a second time, so the input "
-                        "cannot be stdin", outputs.EX_USAGE, cohort=cohort)
+        if not rereadable(args.input[0]):
+            what = "stdin" if args.input == ["-"] else f"a pipe ({args.input[0]})"
+            return fail(f"--filtered-table reads the table a second time, so the input "
+                        f"cannot be {what}", outputs.EX_USAGE, cohort=cohort)
 
     scores, per_bin, top, low = cohort.scores, [], None, None
     if scores:
@@ -223,8 +225,8 @@ def run(args) -> int:
     else:
         chosen = list(cohort.accessions)
 
+    staged = outputs.Staged()
     try:
-        staged = outputs.Staged()
         with staged.open(paths["primary"]) as f:
             f.write("".join(f"{a}\n" for a in chosen))
         if paths["filtered_table"] is not None:
@@ -233,8 +235,9 @@ def run(args) -> int:
             print(f"[stratify] {n_rows:,} table rows of the chosen accessions -> "
                   f"{paths['filtered_table']}")
         staged.commit(remove=outputs.stale(paths["primary"], paths, OPTIONAL))
-    except OSError as e:
-        return fail(f"cannot write the outputs: {e}", cohort=cohort)
+    except (OSError, ValueError) as e:
+        staged.abort()
+        return fail(f"cannot write the outputs: {helptext.describe(e)}", cohort=cohort)
 
     print(f"[✓] stratify: {len(chosen):,} of {len(cohort.accessions):,} accessions -> "
           f"{paths['primary']}")

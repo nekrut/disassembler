@@ -537,9 +537,9 @@ def tile_accession_hsps(hsps: list, ref_len: int, min_pident: float, min_coverag
 
     Indels are read from the aligned qseq/sseq: a run of '-' in qseq is an insertion in the
     sample (its bases have no reference position, so they are left out of `seq`), and a run of
-    '-' in sseq is a deletion (written into `seq` as '-'). An indel is kept only when its own HSP
-    supplied the positions it affects: both flanks of an insertion, every position of a
-    deletion. Otherwise another HSP's bases are what the row shows there.
+    '-' in sseq is a deletion (written into `seq` as '-'). An indel is kept only when the HSPs
+    that carry it supplied the positions it affects: both flanks of an insertion, every
+    position of a deletion. Otherwise another HSP's bases are what the row shows there.
     """
     # Four parallel lists, not one list of tuples. `chars` is the row itself, so an
     # ungapped HSP landing on untouched ground is one slice assignment from a string rather
@@ -754,9 +754,6 @@ def tile_accession_hsps(hsps: list, ref_len: int, min_pident: float, min_coverag
                 conflicts.add(pos)
                 break
 
-    def supplied_by(p, k):
-        return 0 <= p < ref_len and own[p] == k
-
     def margin_of(k, kind, pos, length):
         first, end = spans[k]
         return (min(pos - first, end - pos) if kind == "ins"
@@ -778,15 +775,27 @@ def tile_accession_hsps(hsps: list, ref_len: int, min_pident: float, min_coverag
              for k, kind, pos, length, bases in raw
              if margin_of(k, kind, pos, length) >= INDEL_EDGE_WINDOW}
 
-    indels = []
+    # The same indel in several HSPs is one indel, and the positions it affects may be shared
+    # out among them: ownership passes from one contig to the next at the middle of their
+    # overlap, and an indel that sits there has a flank on each side of the handover. Asking
+    # each HSP alone whether it supplied both flanks drops an insertion that both of them
+    # show, and a deletion of two or more bases the handover cuts through.
+    carriers = {}
     for k, kind, pos, length, bases in raw:
+        carriers.setdefault((kind, pos, length, bases), set()).add(k)
+
+    def supplied(p, ks):
+        return 0 <= p < ref_len and own[p] in ks
+
+    indels = []
+    for key, ks in carriers.items():
+        kind, pos, length, bases = key
         if kind == "ins":
-            owned = supplied_by(pos - 1, k) and supplied_by(pos, k)
+            owned = supplied(pos - 1, ks) and supplied(pos, ks)
         else:
-            owned = all(supplied_by(p, k) for p in range(pos, pos + length))
+            owned = all(supplied(p, ks) for p in range(pos, pos + length))
         if owned:
-            indels.append(Indel(kind, pos, length, bases,
-                                (kind, pos, length, bases) not in inner))
+            indels.append(Indel(kind, pos, length, bases, key not in inner))
     indels.sort(key=lambda e: e.pos)
 
     # An edge deletion is an alignment artefact, not a claim about the sample, so its '-'

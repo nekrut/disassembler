@@ -1228,7 +1228,7 @@ pub const KA_CEILING: f32 = 25_000.0;
 /// mechanisms: pruning removes branches below a fraction of *gene depth*, while this gate is a
 /// fraction of the *fork*. Such a site is reported in `minority_left` whatever happens, and
 /// acted on only under `--rescue-minority`.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct MajorityReport {
     /// Sites where the route was moved onto the majority allele.
     pub swaps: usize,
@@ -1245,6 +1245,30 @@ pub struct MajorityReport {
     /// `exempt_minority` is a fork whose walked branch is itself a minority, which only
     /// `--rescue-minority` acts on; the others fire on ordinary two-allele sites as well.
     pub left: MinorityLeft,
+    /// The indel alleles among what was left, in route order. See [`RefusedIndel`].
+    pub refused_indels: Vec<RefusedIndel>,
+}
+
+/// An allele that changes the primary's length, holds more of its fork than the branch the
+/// route carries, and was not taken.
+///
+/// The consensus never takes a frameshift and never moves off a walked minority by default,
+/// and in a de Bruijn graph most such branches are homopolymer-length artefacts. Some are
+/// not: a sample whose 80% allele is a one-base deletion is published as its 20% allele, and
+/// the counts in the summary do not say which accession that was. This does, per accession.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefusedIndel {
+    /// Bases the allele would add to the primary; negative when it removes them.
+    pub delta: i64,
+    /// Its share of the fork's abundance.
+    pub vaf: f64,
+}
+
+impl RefusedIndel {
+    /// `-1:0.8000`: the length change, then the share of the fork.
+    pub fn notation(&self) -> String {
+        format!("{:+}:{:.4}", self.delta, self.vaf)
+    }
 }
 
 /// Why a fork whose untaken branch is an outright majority was left alone. Counts only.

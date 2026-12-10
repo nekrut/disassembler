@@ -14,6 +14,10 @@ and before collapsing, one row per clean accession:
 A haplotype is a row plus its trusted indels, the ones not marked `(edge)`: an insertion has
 no column, so the row alone cannot tell two accessions apart that differ only by one. The
 walker writes the same bytes from `walker/src/io/msa.rs`.
+
+`sieve` passes the reference row through, and when it drops rows it says so there
+(`sieved=<rows kept>/<rows read>`, before `type=reference`): the uncollapsed form carries no
+count that would show the loss, and `merge` must not count what is left as a cohort.
 """
 
 from __future__ import annotations
@@ -101,7 +105,8 @@ def is_wildtype_row(header: str) -> bool:
 
 # Exact, and anchored at both ends: an id may hold spaces, `/` or `|`, and the fields after
 # it may not. These read what the writers above and the walker's write, and nothing else.
-_REFERENCE = re.compile(r"REFERENCE_(.+) len=(\d+)(?: count=(\d+))? type=reference")
+_REFERENCE = re.compile(r"REFERENCE_(.+) len=(\d+)(?: count=(\d+))?(?: sieved=(\d+)/(\d+))? "
+                        r"type=reference")
 _ACCESSION = re.compile(r"(.+) cov=\S+ pid=\S+ status=(\S+)(?: anchor=\S+)?(?: indels=(\S+))?")
 _HAPLOTYPE = re.compile(r"haplotype_\d+ count=(\d+) freq=\S+ tag=\S+(?: indels=(\S+))?")
 
@@ -109,7 +114,8 @@ _HAPLOTYPE = re.compile(r"haplotype_\d+ count=(\d+) freq=\S+ tag=\S+(?: indels=(
 class Reference(NamedTuple):
     id: str
     length: int
-    count: int | None   # None in the per-accession form
+    count: int | None            # None in the per-accession form
+    sieved: tuple | None = None  # (rows kept, rows read), once a sieve has dropped rows
 
 
 def parse_reference(header: str) -> Reference | None:
@@ -117,7 +123,26 @@ def parse_reference(header: str) -> Reference | None:
     m = _REFERENCE.fullmatch(header)
     if not m:
         return None
-    return Reference(m.group(1), int(m.group(2)), None if m.group(3) is None else int(m.group(3)))
+    return Reference(m.group(1), int(m.group(2)), None if m.group(3) is None else int(m.group(3)),
+                     None if m.group(4) is None else (int(m.group(4)), int(m.group(5))))
+
+
+def sieved_header(line: str, kept: int, read: int) -> str:
+    """A reference row's header line after a sieve kept `kept` of the `read` rows behind it.
+
+    Left as it was when it is not one of this suite's, or when nothing was dropped: that
+    alignment is still what its writer wrote. A second pass counts from the rows the first
+    one read.
+    """
+    ref = parse_reference(line.rstrip("\r\n")[1:])
+    if ref is None:
+        return line
+    if ref.sieved is not None:
+        read = ref.sieved[1]
+    elif kept >= read:
+        return line
+    count = "" if ref.count is None else f" count={ref.count}"
+    return f">REFERENCE_{ref.id} len={ref.length}{count} sieved={kept}/{read} type=reference\n"
 
 
 def parse_accession(header: str):
@@ -158,5 +183,5 @@ def records(fh):
 __all__ = [
     "FULL_LENGTH", "PARTIAL", "Reference", "haplotype_id", "is_reference_row",
     "is_wildtype_row", "parse_accession", "parse_haplotype", "parse_reference", "records",
-    "reference_row", "rewrite_ids", "shannon_bits", "write_collapsed",
+    "reference_row", "rewrite_ids", "shannon_bits", "sieved_header", "write_collapsed",
 ]

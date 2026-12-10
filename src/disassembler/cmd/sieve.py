@@ -4,9 +4,9 @@ Wraps `l1_pipeline_serial` from kmer-diversity-sieve at gene-scale settings (tau
 sketch 256; the binary's own defaults target whole-genome archives). See docs/sieve.md.
 
 It thins and does nothing else: no length or gap gate unless asked for, and no reference. A
-leading reference row, as `tile` and `walk` write it, is passed through untouched and never
-absorbs a real row. Their wild-type row is sieved like any other and written whether or not
-it is promoted.
+leading reference row, as `tile` and `walk` write it, is passed through and never absorbs a
+real row; when rows were dropped its header says how many (`alignment.sieved_header`). Their
+wild-type row is sieved like any other and written whether or not it is promoted.
 
 Novelty is judged across the whole input and exact duplicates are dropped first. Both are the
 wrapper's choice, not the binary's default: `--month-partition` and `--no-dedup` hand each
@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 from disassembler import __version__
+from disassembler import alignment
 from disassembler import helptext
 from disassembler import outputs
 from disassembler import summary as summary_io
@@ -180,7 +181,7 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
     started = time.time()
     resolved = resolve_sieve(sieve_bin)
     if not resolved:
-        return helptext.fail("sieve", not_found_message("sieve"), EX_TOOL_NOT_FOUND)
+        return helptext.fail("sieve", not_found_message("sieve", sieve_bin), EX_TOOL_NOT_FOUND)
     err = sieve_version_error(resolved)
     if err:
         return helptext.fail("sieve", err, EX_TOOL_NOT_FOUND)
@@ -250,6 +251,13 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
         if reference is not None:
             print("[sieve] the first record is a reference row: passed through, not sieved.",
                   flush=True)
+            ref = alignment.parse_reference(reference[0].rstrip("\n")[1:])
+            if ref is not None and ref.count is None:
+                print("[warn] the input is an uncollapsed alignment, one row per accession "
+                      "(--no-merge or --per-accession). It has no tag=WT row, so a row equal "
+                      "to the reference is thinned like any other, and what is left cannot "
+                      "be merged. Merge first (disassembler merge), then sieve.",
+                      file=sys.stderr)
 
         if months is not None and n_in:
             dated = n_in - months[None]
@@ -292,19 +300,24 @@ def sieve_run(input_fasta, output_fasta, *, threshold: float = DEFAULT_THRESHOLD
             return fail(f"nothing was promoted: {why}. Pass --allow-empty to accept an "
                         f"empty result.", EX_FAIL, counts, n_in, reference)
 
-        final, restored = outputs.Staged(), []
+        # The rows first, since the reference row says how many of them were kept.
+        restored, body = [], staged_out if n_promoted else None
+        if wildtype:
+            body = work / "kept.fasta"
+            try:
+                with open(body, "w", encoding="utf-8") as fkept:
+                    restored = write_kept(staged_in, staged_out if n_promoted else None,
+                                          set(wildtype), fkept)
+            except ValueError as e:
+                return fail(str(e), EX_FAIL, counts, n_in, reference)
+        final = outputs.Staged()
         with final.open(out) as fout:
             if reference is not None:
-                fout.writelines(reference)
-            if wildtype:
-                try:
-                    restored = write_kept(staged_in, staged_out if n_promoted else None,
-                                          set(wildtype), fout)
-                except ValueError as e:
-                    final.abort()
-                    return fail(str(e), EX_FAIL, counts, n_in, reference)
-            elif n_promoted:
-                with open(staged_out, encoding="utf-8") as fin:
+                fout.write(alignment.sieved_header(reference[0], n_promoted + len(restored),
+                                                   n_in))
+                fout.writelines(reference[1:])
+            if body is not None:
+                with open(body, encoding="utf-8") as fin:
                     shutil.copyfileobj(fin, fout)
         final.commit(remove=outputs.stale(out, paths, {}))
     except OSError as e:

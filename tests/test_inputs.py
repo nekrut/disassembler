@@ -55,6 +55,16 @@ class TestSniff(Base):
         with self.assertRaises(ValueError):
             inputs.read(self.write("x.txt", "\n\n"))
 
+    def test_one_empty_file_is_told_apart_from_an_empty_shard(self):
+        # `walk` reads the first as an empty accession list; the second is a cut-off result.
+        for text in ("", "\n\n", "# nothing selected\n"):
+            with self.assertRaises(inputs.Empty):
+                inputs.read(self.write("x.txt", text))
+        good = self.write("a.json", json.dumps({"i": {"g": {"SRR1": 0.5}}}))
+        with self.assertRaises(ValueError) as cm:
+            inputs.read([good, self.write("b.json", "")])
+        self.assertNotIsInstance(cm.exception, inputs.Empty)
+
     def test_gzip_is_read_by_magic_bytes(self):
         p = self.tmp / "list.dat"
         p.write_bytes(gzip.compress(b"SRR1\nSRR2\n"))
@@ -189,6 +199,31 @@ class TestKmindex(Base):
     def test_an_empty_result_is_an_empty_cohort(self):
         c = inputs.read(self.shard("a", {}))
         self.assertEqual((c.accessions, c.counts["empty_files"]), ([], 1))
+        for payload in ({"i": {}}, {"i": {"g": {}}}):
+            self.assertEqual(inputs.read(self.shard("b", payload)).accessions, [])
+
+    def test_a_json_object_of_another_shape_is_not_a_kmindex_result(self):
+        cases = {
+            # The 0.1.x scores file.
+            "flat": ({"SRR1": 0.9, "SRR2": 0.8}, "flat {accession: score}"),
+            "list": ({"i": [{"SRR1": 0.9}]}, "holds a list"),
+            "short": ({"i": {"g": 0.9}}, "'g' under 'i' holds a number"),
+            "mixed": ({"i": {"g": {"SRR1": 0.9}}, "note": "x"}, "'note' holds a string"),
+            # One of this suite's own summaries: its key names were read as accessions.
+            "summary": ({"schema": 3, "tool": {"name": "tile", "version": "0.2.0"},
+                         "inputs": {"source": {"kind": "file", "n_requested": 5}},
+                         "cohort": {"tiers": {"clean_full": 10}}},
+                        "summary of a disassembler tile run"),
+        }
+        for name, (payload, needle) in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError) as cm:
+                inputs.read(self.shard(name, payload))
+            self.assertIn(needle, str(cm.exception))
+            self.assertIn(name, str(cm.exception), "the file is named")
+        # Among shards too, and the good shard does not rescue it.
+        good = self.shard("good", {"i": {"g": {"SRR1": 0.5}}})
+        with self.assertRaises(ValueError):
+            inputs.read([good, self.shard("flat2", {"SRR1": 0.9})])
 
     def test_other_kinds_cannot_be_given_several_at_once(self):
         a = self.write("l1", "SRR1\n")

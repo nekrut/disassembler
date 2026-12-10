@@ -15,7 +15,9 @@ use crate::error::{Error, Result};
 use crate::types::{Accession, Compressed, FetchedUnitigs, Payload, PayloadSource};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// URL for an accession's unitig file.
 pub fn unitigs_url(accession: &str) -> String {
@@ -57,6 +59,76 @@ pub struct Fetcher {
     /// Spools that can exist at once, which is `peak_graphs_for` the run's own work. Zero
     /// under `--fetch-only`, which parses nothing and so spools nothing.
     spool_slots: usize,
+    outage: Outage,
+}
+
+/// How long the bucket may be silent, once it has answered in this run, before the run stops
+/// fetching. Until it has answered once there is nothing to wait for.
+const OUTAGE_PATIENCE: Duration = Duration::from_secs(600);
+
+/// Notices that the bucket is not answering, and stops the run fetching.
+///
+/// Without it a run with no network ends only after every accession has used all its
+/// attempts: about half a minute per batch of fetch workers, 11 hours for 10,000 accessions.
+///
+/// An accession is *unreached* when it was given up and none of its attempts got a response,
+/// of any status. Fetching stops once `limit` accessions in a row were unreached and the
+/// bucket has either never answered in this run or last answered `patience` ago. So a run
+/// started without a network ends after its first batch, and an outage in the middle of a
+/// long run costs the accessions it hit and no more, unless it outlasts `patience`.
+struct Outage {
+    limit: usize,
+    patience: Duration,
+    streak: AtomicUsize,
+    last_answer: Mutex<Option<Instant>>,
+    /// Set once. Every fetch after it fails with [`Error::FetchStopped`] and no request.
+    stopped: OnceLock<()>,
+}
+
+impl Outage {
+    fn new(limit: usize, patience: Duration) -> Self {
+        Self {
+            limit: limit.max(1),
+            patience,
+            streak: AtomicUsize::new(0),
+            last_answer: Mutex::new(None),
+            stopped: OnceLock::new(),
+        }
+    }
+
+    /// The bucket sent a response, whatever it said.
+    fn answered(&self) {
+        self.streak.store(0, Ordering::Relaxed);
+        *self.last_answer.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// An accession was given up without one response. `last` is its final error.
+    fn unreached(&self, last: &str) {
+        let n = self.streak.fetch_add(1, Ordering::Relaxed) + 1;
+        if n < self.limit {
+            return;
+        }
+        let silent = self.last_answer.lock().unwrap().map(|t| t.elapsed());
+        let since = match silent {
+            None => "has not answered in this run".to_string(),
+            Some(d) if d >= self.patience => {
+                format!("has not answered for {} minutes", d.as_secs() / 60)
+            }
+            Some(_) => return,
+        };
+        if self.stopped.set(()).is_ok() {
+            eprintln!(
+                "[logan-walker] the Logan bucket {since}: {n} accessions in a row got no \
+                 response ({last}). Fetching stops here. What is not in --unitigs-cache is \
+                 reported as an error without being tried, and --revalidate checks nothing \
+                 more."
+            );
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.get().is_some()
+    }
 }
 
 impl Fetcher {
@@ -88,6 +160,8 @@ impl Fetcher {
             revalidate: cfg.revalidate,
             spool_dir: cfg.spool_dir.clone(),
             spool_slots: cfg.peak_graphs_for(n_accessions),
+            // At least two, so one accession alone never decides it.
+            outage: Outage::new(cfg.fetch_workers.max(2), OUTAGE_PATIENCE),
         }
     }
 
@@ -164,7 +238,9 @@ impl Fetcher {
             // What `--revalidate` decided about this entry, if it ran. `None` here means the
             // cached bytes are used as they always were.
             let mut revalidated: Option<&'static str> = None;
-            if path.exists() && self.revalidate && !self.offline {
+            if path.exists() && self.revalidate && !self.offline && self.outage.stopped() {
+                revalidated = Some("unavailable");
+            } else if path.exists() && self.revalidate && !self.offline {
                 match self.check_cached(index, accession, &path, &unitigs_url(accession)) {
                     Revalidation::Current => revalidated = Some("current"),
                     Revalidation::Unavailable => revalidated = Some("unavailable"),
@@ -389,7 +465,21 @@ impl Fetcher {
         accession: &Accession,
         mark: Option<&'static str>,
     ) -> Result<FetchedUnitigs> {
-        let url = unitigs_url(accession);
+        self.download_from(&unitigs_url(accession), index, accession, mark)
+    }
+
+    /// [`Fetcher::download`] from `url`, so a test can name a server of its own.
+    fn download_from(
+        &self,
+        url: &str,
+        index: usize,
+        accession: &Accession,
+        mark: Option<&'static str>,
+    ) -> Result<FetchedUnitigs> {
+        let stopped = || Error::FetchStopped { accession: accession.clone() };
+        if self.outage.stopped() {
+            return Err(stopped());
+        }
         let mut last: String = String::from("no attempt made");
         // One transfer across all the attempts, so an attempt that was interrupted after
         // real progress resumes where it stopped rather than starting again.
@@ -399,8 +489,12 @@ impl Fetcher {
         let mut failures: u32 = 0;
 
         for _attempt in 1..=MAX_FETCH_ATTEMPTS_EVER {
+            // Another worker's accessions settled it while this one waited to retry.
+            if self.outage.stopped() {
+                return Err(stopped());
+            }
             let before = xfer.got;
-            match self.try_once(index, accession, &url, None, &mut xfer) {
+            match self.try_once(index, accession, url, None, &mut xfer) {
                 // No cache write here any more. `try_once` streams the body straight into the
                 // cache entry, so by the time it returns the bytes are already on disk and
                 // already renamed into place. The old shape read the object into a `Vec`,
@@ -458,6 +552,9 @@ impl Fetcher {
             if failures >= self.attempts {
                 break;
             }
+        }
+        if !xfer.answered {
+            self.outage.unreached(&last);
         }
         Err(Error::Fetch {
             accession: accession.clone(),
@@ -554,6 +651,8 @@ impl Fetcher {
         let mut resp = req
             .call()
             .map_err(|e| FetchAttempt::Transient(format!("request failed: {e}"), None))?;
+        xfer.answered = true;
+        self.outage.answered();
 
         let status = resp.status().as_u16();
         // How much of the object this response carries, and from where.
@@ -1122,6 +1221,8 @@ struct Transfer {
     etag: Option<String>,
     /// Provenance from the first response that carried a body.
     payload: Payload,
+    /// Some attempt got a response, of any status: the bucket was reached.
+    answered: bool,
 }
 
 impl Transfer {
@@ -1132,6 +1233,7 @@ impl Transfer {
             got: 0,
             etag: None,
             payload: Payload::default(),
+            answered: false,
         }
     }
 
@@ -1868,6 +1970,138 @@ mod size_cap_tests {
         let url = serve_without_length(zbody(10));
         let got = attempt(&fetcher(10), "X", &url).ok().expect("refused at the cap");
         assert_eq!(got.compressed_len, 10);
+    }
+}
+
+#[cfg(test)]
+mod outage_tests {
+    use super::*;
+    use crate::config::Config;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A loopback address nothing listens on: every request is refused at once.
+    fn dead_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/x")
+    }
+
+    /// Serve one request with HTTP 500.
+    fn serve_500() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = sock.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        format!("http://127.0.0.1:{port}/x")
+    }
+
+    /// One attempt per accession and a limit of two, talking to loopback directly.
+    fn fetcher() -> Fetcher {
+        let cfg = Config { fetch_attempts: 1, fetch_workers: 2, ..Config::default() };
+        let mut f = Fetcher::new(&cfg);
+        f.agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder().proxy(None).http_status_as_error(false).build(),
+        );
+        f
+    }
+
+    fn get(f: &Fetcher, url: &str, acc: &str) -> Error {
+        match f.download_from(url, 0, &acc.to_string(), None) {
+            Err(e) => e,
+            Ok(_) => panic!("{acc}: fetched from a server that serves nothing"),
+        }
+    }
+
+    #[test]
+    fn the_count_and_the_silence_decide_it() {
+        let hour = Duration::from_secs(3600);
+        let o = Outage::new(3, hour);
+        o.unreached("x");
+        o.unreached("x");
+        assert!(!o.stopped());
+        o.unreached("x");
+        assert!(o.stopped(), "three in a row, and the bucket never answered");
+
+        // An answer starts the count again, and from then on a silence has to last.
+        let o = Outage::new(2, hour);
+        o.unreached("x");
+        o.answered();
+        for _ in 0..20 {
+            o.unreached("x");
+        }
+        assert!(!o.stopped(), "it answered a moment ago");
+        let o = Outage::new(2, Duration::ZERO);
+        o.answered();
+        o.unreached("x");
+        assert!(!o.stopped());
+        o.unreached("x");
+        assert!(o.stopped(), "silent for as long as the run waits");
+    }
+
+    /// With no network the run stops fetching after its first batch, and what is left is
+    /// failed without a request.
+    #[test]
+    fn a_bucket_that_never_answers_stops_the_fetching() {
+        let f = fetcher();
+        let dead = dead_url();
+        for acc in ["A1", "A2"] {
+            let e = get(&f, &dead, acc);
+            assert!(matches!(e, Error::Fetch { .. }), "{e}");
+            assert!(e.to_string().contains("giving up after 1 failed attempts"), "{e}");
+        }
+        assert!(f.outage.stopped());
+        // A server is listening now, and is not asked.
+        let e = get(&f, &serve_500(), "A3");
+        assert!(matches!(e, Error::FetchStopped { .. }), "{e}");
+        assert!(e.to_string().contains("[A3] not fetched"), "{e}");
+    }
+
+    /// An accession the bucket answered, with whatever status, is not a sign of an outage.
+    #[test]
+    fn an_accession_the_bucket_answered_does_not_count() {
+        let f = fetcher();
+        let dead = dead_url();
+        get(&f, &dead, "A1");
+        let e = get(&f, &serve_500(), "A2");
+        assert!(e.to_string().contains("HTTP 500"), "{e}");
+        // Not stopped by the next two either: the bucket answered seconds ago.
+        get(&f, &dead, "A3");
+        get(&f, &dead, "A4");
+        assert!(!f.outage.stopped());
+        assert!(matches!(get(&f, &dead, "A5"), Error::Fetch { .. }));
+    }
+
+    /// The cache needs no network, so a stopped run still reads it, and says of a
+    /// revalidation it did not make that it did not make it.
+    #[test]
+    fn a_stopped_run_still_reads_its_cache() {
+        let dir = std::env::temp_dir().join(format!("logan-walker-outage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = zstd::encode_all(&b">HAVE1_0\nACGT\n"[..], 3).unwrap();
+        std::fs::write(cache_path(&dir, "HAVE1"), &body).unwrap();
+        let mut f = fetcher();
+        f.cache_dir = Some(dir.clone());
+        f.revalidate = true;
+        f.outage.unreached("x");
+        f.outage.unreached("x");
+        assert!(f.outage.stopped());
+
+        let hit = f.fetch(0, &"HAVE1".to_string()).unwrap();
+        assert_eq!(hit.compressed_len, body.len());
+        assert_eq!(hit.payload.revalidated, Some("unavailable"));
+        let miss = f.fetch(1, &"MISS1".to_string()).err().expect("not in the cache");
+        assert!(matches!(miss, Error::FetchStopped { .. }), "{miss}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

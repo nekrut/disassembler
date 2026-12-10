@@ -16,13 +16,13 @@ so the result is the alignment one run over the whole cohort would have written.
 # Each job leaves its alignment uncollapsed, and one merge collapses them all
 disassembler walk --ref gene.fasta --input part_01.txt -o parts/part_01.fasta --no-merge
 disassembler walk --ref gene.fasta --input part_02.txt -o parts/part_02.fasta --no-merge
-disassembler merge --input parts/part_01.fasta parts/part_02.fasta -o gene.fasta
+disassembler merge --input parts/part_01.fasta parts/part_02.fasta -o merged.fasta
 ```
 
 | flag | meaning |
 |---|---|
-| `-i, --input <FILE>...` | the alignments to merge, plain or gzipped. Give several after one flag, or repeat the flag; `-` reads standard input, once. They are read in the order given |
-| `-o, --output <FILE>` | the merged alignment; the summary is written beside it as `<-o stem>.summary.json` |
+| `-i, --input <FILE>...` | the alignments to merge, plain or gzipped. Give several after one flag, or repeat the flag; `-` reads standard input, once, and a pipe (`<(zcat part.fasta.gz)`) is read once too. They are read in the order given |
+| `-o, --output <FILE>` | the merged alignment; the summary is written beside it as `<-o stem>.summary.json`. An output that lands on an input is refused, but `merge` never reads the reference file, so it cannot tell when `-o` names it: give the merged alignment a name of its own |
 | `--accession-table [<FILE>]` | on request: one line per accession in the alignment, with the input it came from and the haplotype it joined (`<-o stem>.accessions.tsv`) |
 | `--no-summary` | do not write the summary |
 | `--allow-empty` | exit 0 when no input holds a clean row |
@@ -67,8 +67,8 @@ reproduces a single run exactly, lets a repeated accession be caught, and can fi
 without rerunning them: its counts are exact, and that is all it carries.
 
 What is not an alignment is refused rather than guessed at: the `--flagged` rows, the
-`--reconstructed` sequences, an A2M, and an alignment that `sieve` has thinned (its counts no
-longer add up to its reference row's). Clean-partial rows, which `tile --per-accession
+`--reconstructed` sequences, an A2M, and an alignment that `sieve` has thinned (its reference
+row says so). Clean-partial rows, which `tile --per-accession
 --include-partials` writes, are passed over and counted, because the alignment holds
 full-length rows only.
 
@@ -109,6 +109,9 @@ alignment does not say which accessions it counted.
 the reference, how many inputs of each form were read, how many clean-partial rows were passed
 over, and the cohort statistics a single run reports (`clean`, `clean_unique_haplotypes`,
 `clean_with_indels`, `wildtype_count`, `wildtype_fraction`, `shannon_entropy_bits`).
+`run.status` is about yield, as in `walk` and `tile`: `ok` when every row read is in the
+alignment, `partial` when clean-partial rows were passed over, and `failed` when no input
+held a clean row, which `--allow-empty` turns into exit 0 without changing the status.
 
 ## When the result equals a single run
 
@@ -146,15 +149,24 @@ for p in parts/part_*.txt; do
     disassembler walk --ref gene.fasta --input "$p" -o "${p%.txt}.fasta" \
         --no-merge --allow-empty --accession-table
 done
+# Every piece must have finished: one that did not exit 0 has written what it did finish
+for p in parts/part_*.txt; do
+    grep -qs '"exit_code": 0,' "${p%.txt}.summary.json" || echo "not finished: $p"
+done
 # One collapse over all of them
-disassembler merge --input parts/part_*.fasta -o gene.fasta --accession-table
+disassembler merge --input parts/part_*.fasta -o merged.fasta --accession-table
 ```
 
 `--allow-empty` on the jobs keeps a piece in which no accession was clean from failing its job:
 its alignment is the reference row alone, which `merge` reads as zero rows. It forgives an
-empty alignment and nothing else, so a job in which an accession errored still fails. The
-jobs' accession tables (`parts/part_*.accessions.tsv`, one line per accession whatever became
-of it) concatenate, minus the repeated header lines, and so do their SNV tables.
+empty alignment and nothing else, so a job in which an accession errored still fails (exit 4,
+or 3 when every one did). **That job has still written an alignment**, holding the accessions
+it finished, at the name the glob picks up. The check before the merge is what finds it: a
+piece whose summary is missing, or records an exit code other than 0, is rerun first. `merge`
+looks too, where it can (see [what it warns about](#what-it-warns-about)), but it merges
+what it is given. The jobs' accession tables (`parts/part_*.accessions.tsv`, one line per
+accession whatever became of it) concatenate, minus the repeated header lines, and so do
+their SNV tables.
 
 **`tile`**, when a search was run in batches and left several LexicMap tables:
 
@@ -162,7 +174,7 @@ of it) concatenate, minus the repeated header lines, and so do their SNV tables.
 for t in hits_*.tsv.gz; do
     disassembler tile --ref gene.fasta --input "$t" -o "tiled/$(basename "$t" .tsv.gz).fasta" --no-merge
 done
-disassembler merge --input tiled/*.fasta -o gene.fasta
+disassembler merge --input tiled/*.fasta -o merged.fasta
 ```
 
 One LexicMap table does not need this: `tile` streams it in one pass. If a table is cut by
@@ -173,11 +185,13 @@ when both copies came out clean.
 **Runs already done**, collapsed: give their default outputs. The counts are exact.
 
 ```bash
-disassembler merge --input batch1/gene.fasta batch2/gene.fasta -o gene.fasta
+disassembler merge --input batch1/aln.fasta batch2/aln.fasta -o merged.fasta
 ```
 
 **Then sieve, never before.** `sieve` reads the merged alignment like any other. A thinned
-alignment has lost rows, so it is not an input for `merge`.
+alignment has lost rows, so it is not an input for `merge`: the sieve records what it dropped
+in the reference row (`sieved=256/283`, rows kept of rows read), and `merge` refuses a file
+that carries it.
 
 ## What it refuses
 
@@ -192,15 +206,29 @@ summary that says so. An existing `-o` is left as it was.
 | a row that is not the reference's length, or whose header is not of its file's form | the same |
 | an accession met twice across per-accession inputs | it would be counted twice |
 | a collapsed input whose counts do not add up to its reference row's `count=`, or that holds one haplotype twice | it was sieved, edited or cut short |
+| an input whose reference row says a sieve dropped rows (`sieved=<kept>/<read>`), in either form | the rows it dropped took their counts with them |
 
 Three things are usage errors (exit 2): an input given twice, an output that would overwrite
-an input, and `--accession-table` with a collapsed input.
+an input (under any name: a symlink to it is the same file), and `--accession-table` with a
+collapsed input.
 
-One thing is a warning: a collapsed input and a per-accession input that hold the same
-haplotypes with the same counts. That is what one run given in both forms looks like, which a
-glob over a run's directory does (`gene.fasta` and `gene.accessions.fasta`), and it would
-count that run twice. It is not refused, because two small pieces of a cohort can
-legitimately look the same.
+## What it warns about
+
+Two things are warnings on standard error, counted in the summary under
+`inputs.alignments`, and never change the exit code:
+
+- **One run in both forms** (`both_forms`): a collapsed input and a per-accession input that
+  hold the same haplotypes with the same counts. That is what one run given twice looks like,
+  which a glob over a run's directory does (`aln.fasta` and `aln.accessions.fasta`), and it
+  would count that run twice. It is not refused, because two small pieces of a cohort can
+  legitimately look the same.
+- **A piece whose run did not exit 0** (`nonzero_exit`): an alignment does not say what its
+  run failed to finish, but the summary beside it does. For each input file, `merge` reads
+  `<input stem>.summary.json` when it is there and is that alignment's own (written by `walk`,
+  `tile` or `merge`, on the same reference, for the same number of accessions), and warns
+  when it records an exit code other than 0, with the number of accessions that errored.
+  `with_summary` is how many inputs had such a summary, so 0 there means nothing was checked:
+  standard input, a pipe, a run under `--no-summary` and a Galaxy dataset have none.
 
 ## What it cannot check
 
@@ -211,8 +239,12 @@ legitimately look the same.
   the alignment format does not record it. The runs' own summaries do, under `settings`.
 - **A repeated accession in collapsed inputs.** A collapsed alignment names no accessions, so
   the same run counted in two of them cannot be seen.
-- **Completeness.** A missing piece is a smaller cohort, not an error. The summary's
-  `inputs.alignments.n` and `cohort.clean` are the numbers to compare with what was sent out.
+- **Completeness.** A missing piece is a smaller cohort, not an error, and so is a piece
+  whose job stopped early with no summary to say so. The summary's `inputs.alignments.n` and
+  `cohort.clean` are the numbers to compare with what was sent out.
+- **A file thinned by something else.** The sieve marks what it thins; an uncollapsed
+  alignment cut down by hand or by another tool carries no count that would show it. That is
+  also what makes dropping accessions from one on purpose possible.
 
 It does not write a catalogue or an A2M. `tile --catalogue` and `tile --a2m` describe the
 haplotypes of one run, and are not available from a cohort tiled in pieces.

@@ -92,6 +92,131 @@ fn an_indel_near_an_end_of_the_row_is_an_edge() {
     assert!(p.indels.iter().all(|e| e.edge), "{:?}", notations(&p));
 }
 
+/// The first bases of Zika NS5, where a shift of one leaves 6 of 10 bases matching: with
+/// free ends, dropping column 1 and mismatching four bases scored one better than the gap.
+const LOW_COMPLEXITY_HEAD: &[u8] = b"GGGGGTGGAACAGGA";
+
+fn low_complexity_cds(rng: &mut Rng, codons: usize) -> Vec<u8> {
+    let mut r = LOW_COMPLEXITY_HEAD.to_vec();
+    r.extend_from_slice(&cds(rng, codons)[3..]);
+    r
+}
+
+#[test]
+fn an_indel_ten_bases_from_an_end_is_that_indel_not_substitutions() {
+    let r = low_complexity_cds(&mut Rng(21), 120);
+    let m = r.len();
+    let (grid, _) = grid_of(&[("g", &r)]);
+    for want_aa in [false, true] {
+        // Base 11 deleted: a frameshift, and trusted, since ten bases lie before it.
+        let mut q = r.clone();
+        q.remove(10);
+        let p = place(&q, &grid, 0, (0, m), want_aa).unwrap();
+        assert_eq!((notations(&p), p.span, p.mismatches), (vec!["11del".to_string()], (0, m as u32), 0));
+        assert!(!p.indels[0].edge);
+        assert_eq!(&p.row[..14], b"GGGGGTGGAA-AGG");
+        check_inverse(&p, &q);
+
+        // A base inserted ten bases in, and one ten bases before the end.
+        let mut q = r.clone();
+        q.insert(10, b'T');
+        q.insert(m + 1 - 10, b'T');
+        let p = place(&q, &grid, 0, (0, m), want_aa).unwrap();
+        assert_eq!((p.span, p.mismatches, p.indels.len()), ((0, m as u32), 0, 2), "{:?}", notations(&p));
+        assert!(p.indels.iter().all(|e| e.kind == IndelKind::Ins && e.len == 1 && !e.edge), "{:?}", notations(&p));
+        assert_eq!(p.row, r);
+        check_inverse(&p, &q);
+    }
+}
+
+#[test]
+fn a_codon_deleted_near_the_end_leaves_the_stop_where_it_is() {
+    // ATT deleted 12 bases before the end: the sample's own TAA was read one codon to the
+    // left, as a premature stop, and the last codon left uncovered.
+    let mut r = cds(&mut Rng(22), 100);
+    let m = r.len();
+    r[m - 15..m - 3].copy_from_slice(b"ATTATTAATAAT");
+    let (grid, _) = grid_of(&[("g", &r)]);
+    let mut q = r.clone();
+    q.drain(m - 15..m - 12);
+    for want_aa in [false, true] {
+        let p = place(&q, &grid, 0, (0, m), want_aa).unwrap();
+        assert_eq!((p.span, p.mismatches), ((0, m as u32), 0), "{:?}", notations(&p));
+        assert_eq!(p.indels.len(), 1, "{:?}", notations(&p));
+        assert_eq!((p.indels[0].kind, p.indels[0].len), (IndelKind::Del, 3));
+        assert_eq!(&p.row[m - 3..], b"TAA");
+        check_inverse(&p, &q);
+    }
+}
+
+#[test]
+fn an_end_moves_only_for_what_an_indel_there_would_cost() {
+    let mut rng = Rng(23);
+    for case in 0..300 {
+        // Two letters, so a shifted flank matches about half the time.
+        let m = 3 * (40 + rng.below(60));
+        let r: Vec<u8> = (0..m).map(|_| b"GA"[rng.below(2)]).collect();
+        let queries = [query("g", &r)];
+        let grid = build_grid(&queries, None, 11, true).unwrap();
+        let (a, b) = (rng.below(20), m - rng.below(20));
+        let d = 10 + rng.below(12);
+        let len = 1 + rng.below(3);
+        let at_start = rng.below(2) == 0;
+        let deletion = rng.below(2) == 0;
+        let mut q = r[a..b].to_vec();
+        let at = if at_start { d } else { q.len() - d - if deletion { len } else { 0 } };
+        if deletion {
+            q.drain(at..at + len);
+        } else {
+            let ins: Vec<u8> = (0..len).map(|_| b"CT"[rng.below(2)]).collect();
+            q.splice(at..at, ins);
+        }
+        let p = place(&q, &grid, 0, (a, b), false).unwrap();
+        check_inverse(&p, &q);
+        let what = format!("case {case}: {:?}", notations(&p));
+        assert_eq!(p.span, (a as u32, b as u32), "{what}");
+        assert_eq!(p.mismatches, 0, "{what}");
+        assert_eq!(p.indels.len(), 1, "{what}");
+        assert_eq!((p.indels[0].kind == IndelKind::Del, p.indels[0].len as usize), (deletion, len), "{what}");
+    }
+}
+
+#[test]
+fn bases_past_the_gene_end_stay_an_untrusted_insertion() {
+    // What the edge rule is for, as real walks show it: a path that runs on past the stop
+    // codon, or round a circular genome into its own start. The row is the gene's.
+    let mut rng = Rng(25);
+    let r = cds(&mut rng, 150);
+    let m = r.len();
+    let (grid, _) = grid_of(&[("g", &r)]);
+    let mut past = r.clone();
+    past.extend(rng.dna(63));
+    let mut round = r[40..].to_vec();
+    round.extend_from_slice(&r[..29]);
+    for (q, span) in [(&past, (0, m)), (&round, (40, m))] {
+        for want_aa in [false, true] {
+            let p = place(q, &grid, 0, span, want_aa).unwrap();
+            assert_eq!(p.span, (span.0 as u32, m as u32), "{:?}", notations(&p));
+            assert_eq!(p.indels.len(), 1, "{:?}", notations(&p));
+            assert!(p.indels[0].edge && p.indels[0].kind == IndelKind::Ins, "{:?}", notations(&p));
+            assert_eq!(&p.row[span.0..], &r[span.0..]);
+            check_inverse(&p, q);
+        }
+    }
+}
+
+#[test]
+fn a_primary_that_starts_later_than_its_span_says_is_still_uncovered_there() {
+    // The span is a claim about the alignment that produced the primary, and can be off:
+    // then the ends move, for the price of a gap, and nothing is called a deletion.
+    let r = cds(&mut Rng(24), 200);
+    let (grid, _) = grid_of(&[("g", &r)]);
+    let p = place(&r[5..594], &grid, 0, (0, 600), false).unwrap();
+    assert_eq!((p.span, p.indels.len(), p.mismatches), ((5, 594), 0, 0));
+    let p = place(&r[2..600], &grid, 0, (6, 600), false).unwrap();
+    assert_eq!((p.span, p.indels.len(), p.mismatches), ((2, 600), 0, 0));
+}
+
 #[test]
 fn a_wrong_span_is_survived_by_looking_everywhere() {
     let r = cds(&mut Rng(5), 300);

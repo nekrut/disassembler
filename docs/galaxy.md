@@ -56,11 +56,14 @@ More on them, and the questions still open, in
 ## The walker in a job
 
 - It streams unitigs from the public Logan bucket inside the job, so the Galaxy server needs
-  outbound network access.
+  outbound network access. A job without it exits 3 after its first batch of accessions (one to
+  three minutes), with one line on stderr saying the bucket did not answer (see
+  [`walker_reference.md`](walker_reference.md#when-the-bucket-does-not-answer)).
 - Its default scratch directory, `/dev/shm`, is shared by every job on a node and is only
   64 MB inside a default Docker container. A wrapper sets `--scratch-dir` inside the job
   directory.
-- `-w` comes from `GALAXY_SLOTS`. Memory is bounded by `-w` and `--max-subgraph-nodes`, not by
+- `-w` comes from `GALAXY_SLOTS`, and the number of parallel downloads follows it (at most
+  eight), so a wrapper sets one flag. Memory is bounded by `-w` and `--max-subgraph-nodes`, not by
   the size of an accession, and the walker prints the bound at startup (see
   [`walker_reference.md`](walker_reference.md#memory)); disk is what `--max-size-mb` bounds
   ([`#disk`](walker_reference.md#disk)).
@@ -71,7 +74,9 @@ More on them, and the questions still open, in
   as datasets, and a collection of unitig files would count against the user's storage quota.
 
 A job whose alignment comes out empty fails unless `--allow-empty` is set, so a workflow
-decides whether an empty shard is a soft or a hard failure. `--allow-empty` forgives an empty
+decides whether an empty shard is a soft or a hard failure. That includes a job handed an
+empty list, which is what `stratify --allow-empty` writes when nothing was selected: `walk`
+takes it as an empty cohort and writes the reference row alone. `--allow-empty` forgives an empty
 alignment and nothing else: a job in which every accession errored fails with exit code 3
 regardless, and one in which some did fails too, with 4 when the alignment has rows (see
 [`walker_reference.md`](walker_reference.md#exit-status)).
@@ -106,7 +111,9 @@ stratify -> Split file -> walk --no-merge --allow-empty (mapped) -> merge -> [si
   with an alignment holding the reference row alone, which `merge` reads as zero rows. Without
   it one empty piece fails its job and leaves a hole in the collection. It forgives an empty
   alignment only: a job in which an accession errored still fails, and those are filtered out
-  or rerun before merging.
+  or rerun before merging. The failed job is the only signal: outside Galaxy `merge` reads
+  the summary beside each input and warns about a run that did not exit 0, but a dataset has
+  no summary beside it.
 - **Collection order is cohort order.** `merge` breaks ties between haplotypes of equal count
   by which it met first, reading its inputs in order. When the pieces are contiguous and the
   collection is in the list's order (Split file set to keep the order of the lines, not to

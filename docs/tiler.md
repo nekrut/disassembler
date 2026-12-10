@@ -58,7 +58,9 @@ as `qcovHSP >= 80%`, even though together they cover all of it.
 2. **Reads the indels.** A run of `-` in `qseq` is an insertion in the sample, and a run of `-`
    in `sseq` a deletion. A deletion stays in the row as `-` and counts as covered; an insertion
    has no position on the grid, so it is recorded instead (see [Outputs](#outputs)). An indel
-   counts only where its own HSP supplied the row, and one within 10 aligned bases of the end
+   counts only where the HSPs that carry it supplied the row (an indel two overlapping HSPs
+   both show is one indel, wherever between them the row passes from one to the other), and
+   one within 10 aligned bases of the end
    of **every** HSP that carries it is reported as `(edge)` but not trusted: aligners can close
    an alignment with a forced gap there. Adjacent Logan contigs overlap by k-1 = 30 nt, so an
    indel can sit at one contig's end and deep inside the next; judged from the first contig
@@ -238,14 +240,15 @@ alignment one table holding all of them would (see [`merge.md`](merge.md)):
 ```bash
 disassembler tile --ref gene.fasta --input hits_1.tsv.gz -o tiled/hits_1.fasta --no-merge
 disassembler tile --ref gene.fasta --input hits_2.tsv.gz -o tiled/hits_2.fasta --no-merge
-disassembler merge --input tiled/hits_1.fasta tiled/hits_2.fasta -o gene.fasta
+disassembler merge --input tiled/hits_1.fasta tiled/hits_2.fasta -o merged.fasta
 ```
 
 `-o` names a file, the alignment, and every other output is named after it by replacing its
 final extension: `-o erg11.fasta` gives `erg11.summary.json`, `erg11.accessions.tsv` and so
 on. The directory is created if it does not exist. A flag given a path
 (`--accession-table ledger.tsv`, or `--accession-table=ledger.tsv`) writes there instead. Two
-outputs on one path, or an output over an input, is a usage error.
+outputs on one path, or an output over an input, is a usage error. Paths are compared as the
+files they name, so an input reached through a symlink is still the input.
 
 ## Outputs
 
@@ -329,9 +332,9 @@ appended to an untrusted one. They appear in the `indels` column of the accessio
 **The outputs appear together or not at all.** Each is written to `<name>.part` and renamed in
 only once the run has finished, and a file an earlier run left at a derived name this run was
 not asked to write is removed, so a rerun without `--a2m` cannot leave the previous run's A2M
-beside a new alignment. A file given an explicit path is never removed. The summary is the
-exception to "together": a failed run still writes one, saying so, which is how a reader is
-meant to tell.
+beside a new alignment. A file given an explicit path is never removed, and neither is a file
+the run read, whatever its name. The summary is the exception to "together": a failed run
+still writes one, saying so, which is how a reader is meant to tell.
 
 ### The summary
 

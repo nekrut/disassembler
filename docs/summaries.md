@@ -157,16 +157,18 @@ and `tile` say whether the frame and stop rules were applied.
 
 `status` and `exit_code` answer different questions.
 
-`status` is about yield. For `walk` and `tile`, whose unit of work is an accession, it is `ok`
-when every accession reached the alignment, `partial` when some did, and `failed` when none
-did. For `stratify` and `sieve`, whose job is to select, an input that was not selected is not
-a failure: `status` is `ok` when the run exited 0 and `failed` otherwise.
+`status` is about yield. For `walk`, `tile` and `merge`, whose unit of work is an accession,
+it is `ok` when every accession reached the alignment, `partial` when some did, and `failed`
+when none did. For `stratify` and `sieve`, whose job is to select, an input that was not
+selected is not a failure: `status` is `ok` when the run exited 0 and `failed` otherwise.
 
 A tool that could not do its job at all reports `failed` and still writes `tool`, `inputs` and
-`settings`, so a failed run is diagnosable from the summary alone. The Python tools add an
-`error` string saying what failed. The walker has no run-level error to report once it is
-running: an accession that errored is counted in `discards.accessions.error`, and its message
-is in the accession table's `detail` column and on stderr.
+`settings`, so a failed run is diagnosable from the summary alone, and the summary an earlier
+run left at the same `-o` never outlives a failed rerun. Every tool adds an `error` string
+saying what failed. In `walk` that covers a run that stopped before walking anything and an
+output that could not be written afterwards; an accession that errored is not a run-level
+error, and is counted in `discards.accessions.error`, with its message in the accession
+table's `detail` column and on stderr. A usage error (exit 2) writes no summary.
 
 `exit_code` is what the process returned, from one table shared by all five tools:
 
@@ -311,7 +313,7 @@ version floors in `src/disassembler/resolve.py` are what do.
 | `stratify` | one accession of the discovery output | `format` (what the input was recognised as), `records` (the kmindex records or LexicMap queries it held) | `bins.underfilled`; `accessions.not_selected`; `input`: what was dropped while reading | accessions available and selected, the score range, and per bin the requested, available and selected counts |
 | `walk` | one accession | `grid`, `objects` | three groups: `accessions` (twelve outcomes, among them `unplaced`, `flagged_frameshift`, `flagged_premature_stops` and `clean_partial`, the rows `--require-full-length` left out), `alleles` (eight reasons an alternative was rejected) and `minority_sites` (nine reasons the primary still carries the rarer allele) | reconstructed and clean counts, distinct haplotypes, wild-type count and fraction, entropy (raw and full-coverage), coverage and identity quantiles, counts of alternatives, bubbles and SNV sites |
 | `tile` | one accession | nothing | `rows` (five reasons a table row was unusable) and `accessions` (four flags) | tiers, quantiles, entropy (raw, full-coverage and folded), wild-type count and fraction, the ten most frequent haplotypes |
-| `merge` | one accession counted in an input | `alignments`: how many inputs were read, and how many in each form (`per_accession`, `collapsed`) | `accessions.clean_partial`: rows of `tile --include-partials` passed over | clean count, distinct haplotypes, accessions with trusted indels, wild-type count and fraction, entropy, under the names `walk` uses |
+| `merge` | one accession counted in an input | `alignments`: how many inputs were read (`n`), how many in each form (`per_accession`, `collapsed`), how many had their own run's summary beside them (`with_summary`) and of those how many record an exit code other than 0 (`nonzero_exit`), and how many pairs look like one run given in both forms (`both_forms`) | `accessions.clean_partial`: rows of `tile --include-partials` passed over | clean count, distinct haplotypes, accessions with trusted indels, wild-type count and fraction, entropy, under the names `walk` uses |
 | `sieve` | one input record | nothing | `records`: `exact_duplicates` (null under `--no-dedup`, where copies are not counted apart), `failed_gates`, `no_kmers`, `not_promoted` | records in, unique and promoted, and whether a reference row was carried through; `wildtype_restored`, the wild-type rows (`tag=WT`) written although the sieve had not promoted them, null when the input has none; under `--month-partition`, how many records carry a month (`dated`) and how many months there are (`months`), both null otherwise |
 
 ## Migration from the 0.1.x summaries

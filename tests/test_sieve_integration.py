@@ -220,7 +220,7 @@ class TestVersionFloor(Work):
             if saved is not None:
                 os.environ["DISASSEMBLER_SIEVE_BIN"] = saved
         self.assertEqual(rc, 127)
-        self.assertIn("l1_pipeline_serial not found", err)
+        self.assertIn("absent (given as --sieve-bin) is not an executable file", err)
 
     def test_a_binary_killed_by_a_signal_is_named(self):
         killer = self.fake('[ "$1" = --version ] && { echo "kmer-diversity-sieve 9.9.9"; '
@@ -520,7 +520,9 @@ class TestWildtypeThroughTheSieve(WithBinary):
                 ("haplotype_00003 count=1 freq=0.11111 tag=variant_rank_3", self.mutate(ref, 1))]
         rc, out, log, _e = self.run_sieve(rows)
         self.assertEqual(rc, 0, log)
-        self.assertEqual(headers_of(out), [h for h, _ in rows[:3]])
+        # Two of three rows kept, and the reference row says so: its count=9 no longer holds.
+        marked = rows[0][0].replace(" type=", " sieved=2/3 type=")
+        self.assertEqual(headers_of(out), [marked, rows[1][0], rows[2][0]])
         s = self.summary(out)
         self.assertEqual(s["discards"]["records"]["not_promoted"], 2)
         self.assertEqual((s["cohort"]["n_promoted"], s["cohort"]["wildtype_restored"],
@@ -548,9 +550,35 @@ class TestWildtypeThroughTheSieve(WithBinary):
                  self.mutate(self.base, 40))]
         rc, out, log, err = self.run_sieve(rows, min_len=2000)
         self.assertEqual(rc, 0, log + err)
-        self.assertEqual(headers_of(out), [rows[0][0], self.WT])
+        self.assertEqual(headers_of(out),
+                         [rows[0][0].replace(" type=", " sieved=1/2 type="), self.WT])
         s = self.summary(out)
         self.assertEqual((s["discards"]["records"]["failed_gates"], s["run"]["n_ok"]), (2, 1))
+
+    def test_an_uncollapsed_alignment_is_warned_about_and_cannot_be_merged_after(self):
+        # One row per accession: no tag=WT row to keep, and no count to show what was lost.
+        ref = self.long_base
+        status = "cov=1.0000 pid=99.99 status=CLEAN_FULL_LENGTH"
+        rows = [("REFERENCE_g len=30000 type=reference", ref),
+                (f"SRR1 {status}", self.mutate(ref, 1)), (f"SRR2 {status}", ref),
+                (f"SRR3 {status}", self.mutate(ref, 1))]
+        rc, out, log, err = self.run_sieve(rows)
+        self.assertEqual(rc, 0, log + err)
+        self.assertIn("[warn] the input is an uncollapsed alignment", err)
+        self.assertIn("Merge first (disassembler merge), then sieve.", err)
+        marked = "REFERENCE_g len=30000 sieved=1/3 type=reference"
+        self.assertEqual(headers_of(out), [marked, rows[1][0]])
+        rc, _log, err = quiet(cli.main, ["merge", "-i", str(out), "-o", str(self.work / "m.fasta")])
+        self.assertEqual(rc, 1)
+        self.assertIn("a sieve has thinned it (1 of 3 rows kept)", err)
+        self.assertFalse((self.work / "m.fasta").exists())
+        # Sieved again, it still counts from the rows the first pass read.
+        rc, again, _log, _err = self.run_sieve(src=out, out_name="again.fasta")
+        self.assertEqual(headers_of(again), [marked, rows[1][0]])
+        # A collapsed alignment is the right thing to sieve, and is not warned about.
+        collapsed = [(self.REF.format(n=30000), ref), (self.WT, ref)]
+        rc, _out, _log, err = self.run_sieve(collapsed, out_name="c.fasta")
+        self.assertEqual((rc, err), (0, ""))
 
 
 class TestCli(WithBinary):

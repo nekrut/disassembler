@@ -74,6 +74,68 @@ class TestResolve(unittest.TestCase):
                          [Path("x.a2m")])
 
 
+class TestInputsAreNotOutputs(unittest.TestCase):
+    """Paths are compared as the files they name, and a file the run reads is never tidied."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def refused(self, needle, *args, **kw):
+        with self.assertRaises(outputs.UsageError) as cm:
+            outputs.resolve(*args, **kw)
+        self.assertIn(needle, str(cm.exception))
+
+    def test_an_input_reached_through_a_symlink_is_still_the_output(self):
+        target, link = self.tmp / "all.fasta", self.tmp / "piece.fasta"
+        target.write_text(">r\nACGT\n")
+        link.symlink_to(target)
+        # Either way round: the link as input, or the link as output.
+        self.refused("-o would overwrite the input", target, {}, SPECS, inputs=[str(link)])
+        self.refused("would overwrite the input", link, {}, SPECS, inputs=[str(target)])
+        # And through a linked directory.
+        (self.tmp / "d").mkdir()
+        (self.tmp / "alias").symlink_to(self.tmp / "d")
+        self.refused("would overwrite the input", self.tmp / "d" / "x.fasta", {}, SPECS,
+                     inputs=[str(self.tmp / "alias" / "x.fasta")])
+
+    def test_two_outputs_on_one_file_through_a_symlink(self):
+        (self.tmp / "t.tsv").symlink_to(self.tmp / "x.fasta")
+        self.refused("-o and --table would both be written", self.tmp / "x.fasta",
+                     {"table": str(self.tmp / "t.tsv")}, SPECS)
+        self.refused("the summary and --table would both be written", "x.fasta",
+                     {"table": "x.summary.json"}, SPECS)
+
+    def test_an_input_at_the_part_name_of_an_output(self):
+        # It was opened for writing, and so emptied, before a line of it was read.
+        self.refused("x.fasta.part, which is the input", self.tmp / "x.fasta", {}, SPECS,
+                     inputs=[str(self.tmp / "x.fasta.part")])
+        self.refused("--table is written through", self.tmp / "x.fasta", {"table": outputs.DERIVE},
+                     SPECS, inputs=[str(self.tmp / "x.accessions.tsv.part")])
+
+    def test_an_output_inside_a_directory_read_as_input(self):
+        shards = self.tmp / "shards"
+        shards.mkdir()
+        self.refused("which is read as input", shards / "cohort.txt", {}, SPECS,
+                     inputs=[str(shards)])
+        outputs.resolve(self.tmp / "shards.txt", {}, SPECS, inputs=[str(shards)])
+
+    def test_an_input_at_a_derived_name_is_not_stale(self):
+        table, a2m = self.tmp / "x.accessions.tsv", self.tmp / "x.a2m"
+        table.write_text("accession\nSRR1\n")
+        a2m.write_text("an earlier run's\n")
+        paths = outputs.resolve(self.tmp / "x.fasta", {}, SPECS, inputs=[str(table), "-"])
+        self.assertEqual(outputs.stale(paths["primary"], paths, SPECS), [a2m])
+        # Through a symlink too.
+        link = self.tmp / "in.tsv"
+        link.symlink_to(table)
+        paths = outputs.resolve(self.tmp / "x.fasta", {}, SPECS, inputs=[str(link)])
+        self.assertEqual(outputs.stale(paths["primary"], paths, SPECS), [a2m])
+        staged = outputs.Staged()
+        staged.commit(remove=outputs.stale(paths["primary"], paths, SPECS))
+        self.assertTrue(table.exists())
+        self.assertFalse(a2m.exists())
+
+
 class TestStaged(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

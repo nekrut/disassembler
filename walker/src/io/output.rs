@@ -556,6 +556,9 @@ pub struct RunInfo<'a> {
     /// Units that reached the primary output: rows in the alignment, or objects fetched.
     pub n_ok: usize,
     pub exit_code: u8,
+    /// Why the run failed as a whole: a failed pre-check, or an output that could not be
+    /// written. `None` for a run that wrote everything it was asked for.
+    pub error: Option<String>,
 }
 
 fn write_tool(w: &mut impl Write, run: &RunInfo) -> Result<()> {
@@ -658,6 +661,7 @@ fn write_settings(w: &mut impl Write, run: &RunInfo) -> Result<()> {
         ("hops", c.hops.to_string()),
         ("subgraph_nodes_per_base_guard", jf(c.subgraph_nodes_per_base_guard)),
         ("max_size_mb", (c.max_compressed_bytes / (1024 * 1024)).to_string()),
+        ("max_subgraph_nodes", c.max_subgraph_nodes.to_string()),
         ("min_cov", jf(c.min_cov)),
         ("primary_metric", format!("\"{}\"", c.primary_metric.as_str())),
         ("primary_tie_eps", jf(c.primary_tie_eps)),
@@ -706,7 +710,10 @@ fn write_settings(w: &mut impl Write, run: &RunInfo) -> Result<()> {
 fn write_run_block(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()> {
     let n = s.results.len();
     let ok = run.n_ok;
-    let status = if n > 0 && ok == n {
+    // A run that could not write what it was asked for is not a success, whatever it found.
+    let status = if run.error.is_some() {
+        "failed"
+    } else if n > 0 && ok == n {
         "ok"
     } else if ok == 0 {
         "failed"
@@ -737,7 +744,13 @@ fn write_run_block(w: &mut impl Write, s: &Summary, run: &RunInfo) -> Result<()>
     let outputs: Vec<String> = run.outputs.iter().map(|o| format!("\"{o}\"")).collect();
     writeln!(w, "    \"outputs\": [{}],", outputs.join(", "))?;
     writeln!(w, "    \"n_records\": {n},")?;
-    writeln!(w, "    \"n_ok\": {ok}")?;
+    match &run.error {
+        Some(e) => {
+            writeln!(w, "    \"n_ok\": {ok},")?;
+            writeln!(w, "    \"error\": \"{}\"", esc(e))?;
+        }
+        None => writeln!(w, "    \"n_ok\": {ok}")?,
+    }
     writeln!(w, "  }},")?;
     Ok(())
 }
@@ -1180,6 +1193,7 @@ mod tests {
             n_requested: s.results.len(),
             n_ok: c.n_clean,
             exit_code: 0,
+            error: None,
         }
     }
 
@@ -1214,6 +1228,7 @@ mod tests {
                        "\"align\": \"nt\"", "\"place\": ", "\"merge\": true\n",
                        "\"clean_unique_haplotypes\": 1,", "\"shannon_entropy_bits\": 0.0000,",
                        "\"require_full_length\": false,", "\"clean_partial\": 0,",
+                       "\"max_subgraph_nodes\": 1000000,", "\"n_ok\": 3\n",
                        "\"full_coverage_rows\": 3,", "\"clean_unique_haplotypes_full_coverage\": 1,",
                        "\"shannon_entropy_bits_full_coverage\": 0.0000,"] {
             assert!(text.contains(needle), "{needle}\n{text}");
@@ -1222,6 +1237,26 @@ mod tests {
         let (small, large) = (text.len(), std::fs::read_to_string(&b).unwrap().len());
         assert!(large < small + 64, "{small} bytes for 3 accessions, {large} for 300");
         assert!(small < 4096, "{small}");
+    }
+
+    /// A run-level failure is stated in `run`, and it decides the status whatever was found.
+    #[test]
+    fn a_run_level_error_is_written_escaped_and_makes_the_run_failed() {
+        let (grid, queries) = grid_of(&[("gene", REF)]);
+        let cfg = Config::default();
+        let s = summary_of(vec![placed(0, "SRR0", REF, vec![], &grid)]);
+        let run = RunInfo {
+            exit_code: 1,
+            error: Some("write \"out/x y.fasta\": No space left\non device".to_string()),
+            ..info(&cfg, &queries, &grid, &s)
+        };
+        let p = tmp("runerror").join("s.json");
+        write_summary(&s, &run, &p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        for needle in ["\"status\": \"failed\",", "\"exit_code\": 1,", "\"n_ok\": 1,\n",
+                       "    \"error\": \"write \\\"out/x y.fasta\\\": No space left\\non device\"\n  },"] {
+            assert!(text.contains(needle), "{needle}\n{text}");
+        }
     }
 
     /// Under --no-merge nothing is collapsed, so what only a collapse knows is null and
@@ -1295,6 +1330,7 @@ mod tests {
             n_requested: 1,
             n_ok: 1,
             exit_code: 0,
+            error: None,
         };
         let p = tmp("fetch").join("fetch.summary.json");
         write_summary(&s, &run, &p).unwrap();

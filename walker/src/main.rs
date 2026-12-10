@@ -156,7 +156,7 @@ TUNING:
                                   Seconds a GraphAligner call may take before its accession
                                   fails; 0 waits forever [default: 3600]
     -w, --workers <N>             Compute workers [default: 8]
-        --fetch-workers <N>       Fetch workers [default: 8]
+        --fetch-workers <N>       Fetch workers [default: as -w, at most 8]
         --fetch-attempts <N>      Attempts per accession before it is given up; one that
                                   transferred data resumes and does not count [default: 6]
         --fetch-timeout <SECS>    Seconds one fetch attempt may take [default: 300]
@@ -328,16 +328,42 @@ fn usage<T>(msg: impl Into<String>) -> error::Result<T> {
     Err(error::Error::Usage(msg.into()))
 }
 
+/// The file a path names, symlinks followed, whether or not it exists yet: `-o target` with
+/// `--ref link`, where `link` points at `target`, is one file under two names.
+fn real(p: &std::path::Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    match (abs.parent().and_then(|d| std::fs::canonicalize(d).ok()), abs.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => abs,
+    }
+}
+
+/// What the run reads: the references, the list, and what the wrapper resolved the list from.
+fn input_paths(args: &Args) -> impl Iterator<Item = &PathBuf> {
+    args.query
+        .iter()
+        .chain(&args.accession_list)
+        .chain(&args.resolved_from)
+        .filter(|p| p.as_os_str() != "-")
+}
+
+/// Whether `path` is a file this run reads. Nothing that tidies up may remove one.
+fn is_input(args: &Args, path: &std::path::Path) -> bool {
+    let target = real(path);
+    input_paths(args).any(|input| real(input) == target)
+}
+
 /// Refuse an output that would replace an input, or land in a directory read as input.
 fn not_an_input(args: &Args, name: &str, path: &std::path::Path) -> error::Result<()> {
-    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    let target = abs(path);
-    let inputs = args.query.iter().chain(&args.accession_list).chain(&args.resolved_from);
-    for input in inputs.filter(|p| p.as_os_str() != "-") {
-        if target == abs(input) {
+    let target = real(path);
+    for input in input_paths(args) {
+        if target == real(input) {
             return usage(format!("{name} would overwrite the input {}", input.display()));
         }
-        if input.is_dir() && target.starts_with(abs(input)) {
+        if input.is_dir() && target.starts_with(real(input)) {
             return usage(format!(
                 "{name} would be written into {}, which is read as input",
                 input.display()
@@ -401,10 +427,13 @@ fn resolve_outputs(args: &Args) -> error::Result<Outputs> {
         snv_table: pick(&args.snv_table, "snvs", "tsv"),
         vcf_dir: args.vcf_dir.clone(),
     };
-    // No two files on one path, and none over an input.
+    // No two files on one path, and none over an input. The journal is among them: an
+    // output at one of its names was removed with it when the run finished.
     let named: Vec<(&str, &PathBuf)> = [
         ("-o", Some(&o.msa)),
         ("the summary", o.summary.as_ref()),
+        ("the progress journal", Some(&o.partial)),
+        ("the progress journal", Some(&o.journal)),
         ("--per-accession", o.per_accession.as_ref()),
         ("--accession-table", o.accession_table.as_ref()),
         ("--flagged", o.flagged.as_ref()),
@@ -416,10 +445,9 @@ fn resolve_outputs(args: &Args) -> error::Result<Outputs> {
     .into_iter()
     .filter_map(|(n, p)| p.map(|p| (n, p)))
     .collect();
-    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     for (i, (a, pa)) in named.iter().enumerate() {
         for (b, pb) in &named[i + 1..] {
-            if abs(pa) == abs(pb) {
+            if real(pa) == real(pb) {
                 return usage(format!("{a} and {b} would both be written to {}", pa.display()));
             }
         }
@@ -584,6 +612,7 @@ fn parse_args(argv: &[String]) -> error::Result<Args> {
         allow_empty: false,
         cfg: Config::default(),
     };
+    let mut fetch_workers_given = false;
     let mut c = Cursor { argv, next: 0, flag: "", inline: None };
     while let Some(flag) = c.advance() {
         match flag {
@@ -659,7 +688,10 @@ fn parse_args(argv: &[String]) -> error::Result<Args> {
             }
             "-t" | "--threads" => args.cfg.graphaligner_threads = at_least_one("--threads", &c.value()?)?,
             "-w" | "--workers" => args.cfg.compute_workers = at_least_one("--workers", &c.value()?)?,
-            "--fetch-workers" => args.cfg.fetch_workers = at_least_one(flag, &c.value()?)?,
+            "--fetch-workers" => {
+                args.cfg.fetch_workers = at_least_one(flag, &c.value()?)?;
+                fetch_workers_given = true;
+            }
             "--fetch-attempts" => {
                 args.cfg.fetch_attempts = at_least_one(flag, &c.value()?)?
                     .try_into()
@@ -733,6 +765,11 @@ fn parse_args(argv: &[String]) -> error::Result<Args> {
                 }
             }
         }
+    }
+    // A job given two slots by its scheduler says `-w 2`, and must not open eight downloads.
+    // Above eight the bucket's bandwidth is the limit, so more fetchers buy nothing.
+    if !fetch_workers_given {
+        args.cfg.fetch_workers = args.cfg.compute_workers.min(config::DEFAULT_FETCH_WORKERS);
     }
     Ok(args)
 }
@@ -819,9 +856,57 @@ fn main() -> ExitCode {
         Err(e) => return report(&e),
     };
 
-    match real_main(args) {
+    let mut args = args;
+    let mut known = Known::default();
+    let (started, clock) = (std::time::SystemTime::now(), std::time::Instant::now());
+    match real_main(&mut args, &mut known) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => report(&e),
+        Err(e) => {
+            write_failed_summary(&args, &known, &e, started, clock.elapsed().as_secs_f64());
+            report(&e)
+        }
+    }
+}
+
+/// What a run has established so far, for the summary of one that stops before it writes
+/// its own.
+#[derive(Default)]
+struct Known {
+    /// Where the summary goes. `None` until the outputs are resolved, and under --no-summary.
+    summary: Option<PathBuf>,
+    queries: Option<Vec<types::Query>>,
+    grid: Option<grid::GridRef>,
+    n_requested: usize,
+    /// The run reached its own summary, whether or not the write worked.
+    written: bool,
+}
+
+/// A run that failed before the pipeline's summary: the summary of an earlier run at the
+/// same `-o` would otherwise go on describing an alignment this run did not write. A usage
+/// error touches nothing, as in every tool.
+fn write_failed_summary(args: &Args, known: &Known, e: &error::Error, started: std::time::SystemTime, wall: f64) {
+    let Some(path) = &known.summary else { return };
+    if known.written || matches!(e, error::Error::Usage(_)) {
+        return;
+    }
+    let empty = pipeline::Summary { total: 0, success: 0, results: Vec::new() };
+    let run = io::output::RunInfo {
+        graphaligner: None,
+        cfg: &args.cfg,
+        queries: known.queries.as_deref().unwrap_or(&[]),
+        grid: known.grid.as_ref(),
+        clean: io::output::CleanStats::empty(),
+        merge: !args.no_merge,
+        outputs: Vec::new(),
+        started,
+        wall_seconds: wall,
+        n_requested: known.n_requested,
+        n_ok: 0,
+        exit_code: e.exit_code(),
+        error: Some(e.to_string()),
+    };
+    if let Err(w) = io::output::write_summary(&empty, &run, path) {
+        eprintln!("[warn] the summary of this failed run could not be written to {}: {w}", path.display());
     }
 }
 
@@ -915,7 +1000,8 @@ fn check_run(results: &[types::AccessionResult], rows: usize, allow_empty: bool)
     let total = results.len();
     let errors = results.iter().filter(|r| r.outcome == types::Outcome::Failed).count();
     if total == 0 {
-        return Ok(());
+        // An empty list: the alignment is empty for want of anything to walk.
+        return if allow_empty { Ok(()) } else { Err(error::Error::EmptyCohort) };
     }
     if errors == total {
         return Err(error::Error::AllErrored { total });
@@ -931,6 +1017,14 @@ fn check_run(results: &[types::AccessionResult], rows: usize, allow_empty: bool)
         return Ok(());
     }
     Err(error::Error::NothingReconstructed { total, errors })
+}
+
+/// The exit code a summary states: a write that failed decides it, as it decides the run's.
+fn failed_write_or(first_err: &Option<error::Error>, verdict: &error::Result<()>) -> u8 {
+    match (first_err, verdict) {
+        (Some(e), _) | (None, Err(e)) => e.exit_code(),
+        (None, Ok(())) => 0,
+    }
 }
 
 /// `--fetch-only` succeeds when every accession is in the cache. `allow_empty` accepts the
@@ -995,8 +1089,7 @@ fn fetch_outputs(args: &Args) -> error::Result<(PathBuf, Option<PathBuf>)> {
     not_an_input(args, "-o", &summary)?;
     if let Some(t) = &table {
         not_an_input(args, "--accession-table", t)?;
-        let abs = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone());
-        if abs(t) == abs(&summary) {
+        if real(t) == real(&summary) {
             return usage(format!(
                 "the summary and --accession-table would both be written to {}",
                 t.display()
@@ -1006,7 +1099,7 @@ fn fetch_outputs(args: &Args) -> error::Result<(PathBuf, Option<PathBuf>)> {
     Ok((summary, table))
 }
 
-fn real_main(mut args: Args) -> error::Result<()> {
+fn real_main(args: &mut Args, known: &mut Known) -> error::Result<()> {
     // ---- validate offline / cache flag combinations -----------------------
     if args.cfg.offline && args.cfg.unitigs_cache.is_none() {
         return usage("--offline requires --unitigs-cache <DIR>");
@@ -1029,8 +1122,15 @@ fn real_main(mut args: Args) -> error::Result<()> {
     }
 
     // Where everything goes, before anything is read.
-    let fetch_paths = if args.cfg.fetch_only { Some(fetch_outputs(&args)?) } else { None };
-    let outputs = if args.cfg.fetch_only { None } else { Some(resolve_outputs(&args)?) };
+    let fetch_paths = if args.cfg.fetch_only { Some(fetch_outputs(args)?) } else { None };
+    let outputs = if args.cfg.fetch_only { None } else { Some(resolve_outputs(args)?) };
+    if !args.no_summary {
+        known.summary = match (&fetch_paths, &outputs) {
+            (Some((summary, _)), _) => Some(summary.clone()),
+            (None, Some(o)) => o.summary.clone(),
+            (None, None) => None,
+        };
+    }
     if let Some(o) = &outputs {
         args.cfg.keep_alts = o.alts.is_some();
         args.cfg.keep_bubbles = o.bubbles.is_some();
@@ -1059,8 +1159,12 @@ fn real_main(mut args: Args) -> error::Result<()> {
         })
     };
 
+    // Held in `known`, so a run that fails from here on can still say what it was given.
+    known.queries = queries;
+    let queries = known.queries.as_deref();
+
     // The grid, and with it the reference checks, before anything is fetched.
-    let grid = match &queries {
+    let grid = match queries {
         None => None,
         Some(q) => {
             let g = grid::build_grid(q, args.cfg.grid_ref.as_deref(), args.cfg.genetic_code, args.cfg.non_coding)?;
@@ -1082,6 +1186,9 @@ fn real_main(mut args: Args) -> error::Result<()> {
             Some(g)
         }
     };
+
+    known.grid = grid;
+    let grid = known.grid.as_ref();
 
     // `n_listed` is what was asked for, before duplicates were dropped.
     let (accessions, n_listed) = match (&args.accession, &args.accession_list) {
@@ -1306,6 +1413,7 @@ fn real_main(mut args: Args) -> error::Result<()> {
     let started = std::time::SystemTime::now();
     let run_clock = std::time::Instant::now();
     let n_requested = n_listed;
+    known.n_requested = n_requested;
 
     // --fetch-only: fill the cache and exit. It still writes a summary, on failure too,
     // unless --no-summary.
@@ -1322,20 +1430,6 @@ fn real_main(mut args: Args) -> error::Result<()> {
              (no Logan data or over --max-size-mb), {errors} failed"
         );
         let verdict = check_fetch(ok, negatives, errors, args.allow_empty);
-        let run = io::output::RunInfo {
-            graphaligner: None,
-            cfg: &args.cfg,
-            queries: &[],
-            grid: None,
-            clean: io::output::CleanStats::empty(),
-            merge: true,
-            outputs: if table_path.is_some() { vec!["accession_table"] } else { Vec::new() },
-            started,
-            wall_seconds: run_clock.elapsed().as_secs_f64(),
-            n_requested,
-            n_ok: ok,
-            exit_code: verdict.as_ref().err().map_or(0, |e| e.exit_code()),
-        };
         let mut first_err: Option<error::Error> = None;
         let mut keep = |r: error::Result<()>| {
             if let Err(e) = r {
@@ -1346,10 +1440,30 @@ fn real_main(mut args: Args) -> error::Result<()> {
         if let Some(p) = &table_path {
             keep(io::table::write_accession_table(&summary, None, None, p).map_err(|e| e.at("write", p)));
         }
+        // Last, so it can say whether the table was written.
+        let run = io::output::RunInfo {
+            graphaligner: None,
+            cfg: &args.cfg,
+            queries: &[],
+            grid: None,
+            clean: io::output::CleanStats::empty(),
+            merge: true,
+            outputs: if table_path.is_some() && first_err.is_none() { vec!["accession_table"] } else { Vec::new() },
+            started,
+            wall_seconds: run_clock.elapsed().as_secs_f64(),
+            n_requested,
+            n_ok: ok,
+            exit_code: failed_write_or(&first_err, &verdict),
+            error: first_err.as_ref().map(|e| e.to_string()),
+        };
+        known.written = true;
         if args.no_summary {
             io::output::remove_stale(&summary_path, Some(io::output::SUMMARY_HEAD));
-        } else {
-            keep(io::output::write_summary(&summary, &run, &summary_path).map_err(|e| e.at("write", &summary_path)));
+        } else if let Err(e) =
+            io::output::write_summary(&summary, &run, &summary_path).map_err(|e| e.at("write", &summary_path))
+        {
+            eprintln!("[logan-walker] write failed: {e}");
+            first_err.get_or_insert(e);
         }
         if let Some(e) = first_err {
             // A failed write must not mask a failed fetch.
@@ -1390,7 +1504,7 @@ fn real_main(mut args: Args) -> error::Result<()> {
             args.query.len(),
             args.cfg.primary_metric.as_str()
         );
-        if let Some(line) = mixed_gene_warning(&args.cfg, &queries) {
+        if let Some(line) = mixed_gene_warning(&args.cfg, queries) {
             eprintln!("{line}");
         }
     }
@@ -1401,7 +1515,7 @@ fn real_main(mut args: Args) -> error::Result<()> {
         if grid.is_cds { format!("coding, genetic code {}", grid.code.id) } else { "non-coding".to_string() },
         if args.cfg.align_aa { "amino acids" } else { "nucleotides" }
     );
-    for line in grid::off_grid_warnings(&grid, &queries) {
+    for line in grid::off_grid_warnings(grid, queries) {
         eprintln!("{line}");
     }
 
@@ -1441,7 +1555,7 @@ fn real_main(mut args: Args) -> error::Result<()> {
         outputs.journal.display()
     );
 
-    let summary = pipeline::run(&args.cfg, accessions, &queries, &grid, Some(&journal))?;
+    let summary = pipeline::run(&args.cfg, accessions, queries, grid, Some(&journal))?;
 
     // ---- OUT of the pipeline ----------------------------------------------
     //
@@ -1452,41 +1566,50 @@ fn real_main(mut args: Args) -> error::Result<()> {
     let n_clean = summary.results.iter().filter_map(io::msa::clean_row).count();
     let verdict = check_run(&summary.results, n_clean, args.allow_empty);
     let mut first_err: Option<error::Error> = None;
+    // The kinds that could not be written, so the summary does not list them.
+    let mut unwritten: Vec<&'static str> = Vec::new();
     {
-        let mut keep = |r: error::Result<()>, path: &std::path::Path| {
+        let mut keep = |kind: &'static str, r: error::Result<()>, path: &std::path::Path| {
             if let Err(e) = r.map_err(|e| e.at("write", path)) {
                 eprintln!("[logan-walker] write failed: {e}");
+                unwritten.push(kind);
                 first_err.get_or_insert(e);
             }
         };
         match &collapsed {
-            Some(c) => keep(io::msa::write_msa(&summary, c, &grid, &outputs.msa), &outputs.msa),
-            None => keep(io::msa::write_per_accession(&summary, &grid, &outputs.msa), &outputs.msa),
+            Some(c) => keep("alignment", io::msa::write_msa(&summary, c, grid, &outputs.msa), &outputs.msa),
+            None => keep("alignment", io::msa::write_per_accession(&summary, grid, &outputs.msa), &outputs.msa),
         }
         if let Some(p) = &outputs.per_accession {
-            keep(io::msa::write_per_accession(&summary, &grid, p), p);
+            keep("per_accession", io::msa::write_per_accession(&summary, grid, p), p);
         }
         if let Some(p) = &outputs.accession_table {
-            keep(io::table::write_accession_table(&summary, collapsed.as_ref(), Some(&grid), p), p);
+            keep(
+                "accession_table",
+                io::table::write_accession_table(&summary, collapsed.as_ref(), Some(grid), p),
+                p,
+            );
         }
         if let Some(p) = &outputs.flagged {
-            keep(io::msa::write_flagged(&summary, p), p);
+            keep("flagged", io::msa::write_flagged(&summary, p), p);
         }
         if let Some(p) = &outputs.reconstructed {
-            keep(io::output::write_fasta(&summary, p), p);
+            keep("reconstructed", io::output::write_fasta(&summary, p), p);
         }
         if let Some(p) = &outputs.alts {
-            keep(io::output::write_alts(&summary, p), p);
+            keep("alts", io::output::write_alts(&summary, p), p);
         }
         if let Some(p) = &outputs.bubbles {
-            keep(io::output::write_bubbles(&summary, p), p);
+            keep("bubbles", io::output::write_bubbles(&summary, p), p);
         }
         if let Some(p) = &outputs.snv_table {
-            keep(io::output::write_snv_table(&summary, &grid, p), p);
+            keep("snv_table", io::output::write_snv_table(&summary, grid, p), p);
         }
         if let Some(dir) = &outputs.vcf_dir {
-            keep(io::output::write_vcfs(&summary, &grid, dir), dir);
+            keep("vcfs", io::output::write_vcfs(&summary, grid, dir), dir);
         }
+    }
+    {
         // A rerun asking for fewer outputs must not leave the earlier run's files beside
         // fresh results. Only at derived names, and tables only when they are ours.
         let table_header = io::table::header();
@@ -1495,7 +1618,9 @@ fn real_main(mut args: Args) -> error::Result<()> {
             // all: whatever is at the derived name is from an earlier run.
             let at_derived = derived(&outputs.msa, word, ext);
             let here = outputs.optional().iter().any(|(k, p)| *k == kind && p.is_some_and(|p| *p == at_derived));
-            if here {
+            // A file this run read is not an earlier run's output, whatever it is called:
+            // `--input cohort.accessions.tsv -o cohort.fasta` lost its table here.
+            if here || is_input(args, &at_derived) {
                 continue;
             }
             let header = match kind {
@@ -1506,25 +1631,34 @@ fn real_main(mut args: Args) -> error::Result<()> {
             io::output::remove_stale(&at_derived, header);
         }
         let bin_display = bin.display().to_string();
+        // Last, so it states what the writers above managed: an output that could not be
+        // written is not listed, and the run is not called a success.
         let run = io::output::RunInfo {
             graphaligner: Some((&version, &bin_display)),
             cfg: &args.cfg,
-            queries: &queries,
-            grid: Some(&grid),
+            queries,
+            grid: Some(grid),
             clean: match &collapsed {
-                Some(c) => c.stats(&summary.results, &grid),
-                None => io::msa::uncollapsed_stats(&summary.results, &grid),
+                Some(c) => c.stats(&summary.results, grid),
+                None => io::msa::uncollapsed_stats(&summary.results, grid),
             },
             merge: !args.no_merge,
-            outputs: outputs.written(),
+            outputs: outputs.written().into_iter().filter(|k| !unwritten.contains(k)).collect(),
             started,
             wall_seconds: run_clock.elapsed().as_secs_f64(),
             n_requested,
             n_ok: n_clean,
-            exit_code: verdict.as_ref().err().map_or(0, |e| e.exit_code()),
+            exit_code: failed_write_or(&first_err, &verdict),
+            error: first_err.as_ref().map(|e| e.to_string()),
         };
+        known.written = true;
         match &outputs.summary {
-            Some(p) => keep(io::output::write_summary(&summary, &run, p), p),
+            Some(p) => {
+                if let Err(e) = io::output::write_summary(&summary, &run, p).map_err(|e| e.at("write", p)) {
+                    eprintln!("[logan-walker] write failed: {e}");
+                    first_err.get_or_insert(e);
+                }
+            }
             // An earlier run's summary would describe a different alignment.
             None => io::output::remove_stale(
                 &derived(&outputs.msa, "summary", "json"),
@@ -1752,6 +1886,36 @@ mod flag_tests {
         refused(&["-o", "x.fasta", "--bubbles", "x.summary.json"], "both be written");
         refused(&["-o", "q.fa", "--ref", "q.fa"], "overwrite the input");
         refused(&["-o", "x.fasta", "--input", "l.txt", "--reconstructed", "l.txt"], "overwrite the input");
+        // The journal's two names are the run's own, and are removed when it finishes.
+        refused(&["-o", "x.fasta", "--reconstructed", "x.partial.fasta"], "the progress journal and --reconstructed");
+        refused(&["-o", "x.fasta", "--bubbles", "x.journal.jsonl"], "the progress journal and --bubbles");
+        refused(&["-o", "x.fasta", "--ref", "x.partial.fasta"], "the progress journal would overwrite the input");
+    }
+
+    /// Paths are compared as the files they name: a symlink is the file it points at.
+    #[test]
+    fn an_input_reached_through_a_symlink_is_still_the_output() {
+        let dir = std::env::temp_dir().join(format!("lw-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(p("q.fa"), ">g\nACGT\n").unwrap();
+        std::os::unix::fs::symlink(p("q.fa"), p("alias.fa")).unwrap();
+        std::os::unix::fs::symlink(p("d"), p("d2")).unwrap();
+        let refused = |argv: &[&str], needle: &str| {
+            let v: Vec<String> = [&["-a", "SRR1"], argv].concat().iter().map(|s| s.to_string()).collect();
+            match resolve_outputs(&parse_args(&v).unwrap()) {
+                Err(error::Error::Usage(m)) => assert!(m.contains(needle), "{argv:?}: {m}"),
+                other => panic!("{argv:?}: {:?}", other.map(|_| ())),
+            }
+        };
+        refused(&["--ref", &p("alias.fa"), "-o", &p("q.fa")], "-o would overwrite the input");
+        refused(&["--ref", &p("q.fa"), "-o", &p("alias.fa")], "-o would overwrite the input");
+        refused(&["--ref", &p("q.fa"), "-o", &p("d/x.fasta"), "--alts", &p("d2/x.fasta")], "both be written");
+        // And one that only shares a name's spelling is fine.
+        let v: Vec<String> = ["-a", "SRR1", "--ref", &p("q.fa"), "-o", &p("d/q.fa")].iter().map(|s| s.to_string()).collect();
+        assert!(resolve_outputs(&parse_args(&v).unwrap()).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `disassembler walk` hands over a list it resolved from a table; the table is the input
@@ -2056,5 +2220,22 @@ reference base",
             (2, 3, 1)
         );
         assert!(at_least_one("-w", "two").is_err());
+    }
+
+    /// Fetch workers follow `-w` up to eight, unless the run says otherwise.
+    #[test]
+    fn fetch_workers_follow_the_compute_workers_unless_given() {
+        for (flags, want) in [
+            ("-t 1", (8, 8)),
+            ("-w 1", (1, 1)),
+            ("--workers=3", (3, 3)),
+            ("-w 32", (32, 8)),
+            ("-w 1 --fetch-workers 8", (1, 8)),
+            ("--fetch-workers 8 -w 1", (1, 8)),
+            ("--fetch-workers 12 -w 2", (2, 12)),
+        ] {
+            let args = parse_args(&argv(flags)).unwrap();
+            assert_eq!((args.cfg.compute_workers, args.cfg.fetch_workers), want, "{flags:?}");
+        }
     }
 }

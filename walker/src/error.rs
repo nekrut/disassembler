@@ -15,6 +15,10 @@ pub enum Error {
     File { op: &'static str, path: PathBuf, source: std::io::Error },
     /// Network or S3 failure while streaming unitigs.
     Fetch { accession: String, detail: String },
+    /// Not fetched because the run had stopped fetching: the bucket was not answering
+    /// (`stages::stream::Outage`). An error of the accession like `Fetch`, but said once for
+    /// the run and not once per accession.
+    FetchStopped { accession: String },
     /// zstd frame could not be decoded.
     Decompress { accession: String, detail: String },
     /// A unitig header did not match the expected BCALM2 shape.
@@ -51,6 +55,9 @@ pub enum Error {
     /// nothing (no Logan data, over the size cap, no anchors, no path). `--allow-empty`
     /// accepts the second kind only.
     NothingReconstructed { total: usize, errors: usize },
+    /// No accession was given: an empty list, which `disassembler stratify --allow-empty`
+    /// writes for a cohort that came to nothing. Exit 1 unless `--allow-empty`.
+    EmptyCohort,
     /// Every accession failed with an error: the run itself did not work. Exit code 3, so a
     /// wrapper can tell this from "nothing found", and `--allow-empty` never hides it.
     AllErrored { total: usize },
@@ -103,6 +110,11 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "io error: {e}"),
             Error::File { op, path, source } => write!(f, "cannot {op} {}: {source}", path.display()),
             Error::Fetch { accession, detail } => write!(f, "[{accession}] fetch failed: {detail}"),
+            Error::FetchStopped { accession } => write!(
+                f,
+                "[{accession}] not fetched: the Logan bucket was not answering and the run \
+                 had stopped fetching"
+            ),
             Error::Decompress { accession, detail } => {
                 write!(f, "[{accession}] decompress failed: {detail}")
             }
@@ -117,6 +129,11 @@ impl fmt::Display for Error {
             Error::TooLarge { accession, detail, .. } => {
                 write!(f, "[{accession}] skipped, over --max-size-mb: {detail}")
             }
+            Error::EmptyCohort => write!(
+                f,
+                "no accessions were given, so the alignment is empty. Pass --allow-empty if \
+                 an empty alignment is acceptable here"
+            ),
             Error::NothingReconstructed { total, errors: 0 } => write!(
                 f,
                 "0/{total} accessions are in the alignment, and none errored: nothing was \

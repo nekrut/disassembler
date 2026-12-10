@@ -251,7 +251,8 @@ pub struct Config {
 
     // ---- concurrency ----
     /// Threads streaming from S3. Bandwidth saturates around 8 streams at 17.4 MB/s aggregate,
-    /// so raising this past that buys nothing.
+    /// so raising this past that buys nothing. Unless `--fetch-workers` sets it, the command
+    /// line makes it `compute_workers`, at most [`DEFAULT_FETCH_WORKERS`].
     pub fetch_workers: usize,
     /// Threads running parse through phase.
     ///
@@ -643,6 +644,10 @@ pub fn spool_bytes_for_compressed(compressed_bytes: u64) -> u64 {
     (compressed_bytes as f64 * SPOOL_BYTES_PER_COMPRESSED_BYTE) as u64
 }
 
+/// The most fetch workers a run starts unless `--fetch-workers` asks for more: the bucket's
+/// bandwidth saturates around eight streams.
+pub const DEFAULT_FETCH_WORKERS: usize = 8;
+
 /// Peak memory of a parsed `UnitigGraph`, per byte of its compressed unitig file.
 ///
 /// Measured 2026-10-31 as the process's peak RSS, minus a ~7 MB baseline and the compressed
@@ -726,7 +731,7 @@ impl Default for Config {
             min_shared_kmers: 3,
             subgraph_nodes_per_base_guard: 3.0,
             max_subgraph_nodes: 1_000_000,
-            fetch_workers: 8,
+            fetch_workers: DEFAULT_FETCH_WORKERS,
             compute_workers: 8,
             channel_capacity: 0,
             graphaligner_threads: 1,

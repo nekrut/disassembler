@@ -45,7 +45,7 @@ disassembler sieve --input genomes.fasta.gz -o genomes.sieved.fasta --min-len 27
 | `--max-gap-frac <F>` | off | drop records in which more than this share of the characters are not A, C, G or T. Gaps (`-`) and N both count |
 | `--month-partition` | off | judge novelty within each month instead of across the whole input (below) |
 | `--no-dedup` | off | do not drop exact duplicates first (below) |
-| `--sieve-bin <PATH>` | discovered | the `l1_pipeline_serial` executable: `$DISASSEMBLER_SIEVE_BIN`, then `PATH`, then a build in `extern/kmer-diversity-sieve` |
+| `--sieve-bin <PATH>` | discovered | the `l1_pipeline_serial` executable: `$DISASSEMBLER_SIEVE_BIN`, then `PATH`, then a build in `extern/kmer-diversity-sieve`. A path named here or in the variable is used or reported missing (exit 127); nothing else is tried |
 | `--no-summary` | off | do not write the summary |
 | `--allow-empty` | off | exit 0 when nothing was promoted |
 
@@ -68,7 +68,7 @@ it as what it is:
 
 - **The reference row is passed through, not sieved.** A first record of the form
   `>REFERENCE_<id> ... type=reference` is withheld from the binary and written first in the
-  output, untouched. It is the coordinate system, not a sample, and as the first record it
+  output, its sequence untouched. It is the coordinate system, not a sample, and as the first record it
   would otherwise be the representative that every near-identical haplotype collapsed into,
   the wild type among them.
 - **The wild-type row is always kept.** The haplotype identical to the reference
@@ -82,7 +82,9 @@ it as what it is:
   of near-duplicates is its most common member.
 - **Headers are carried through whole**, so each surviving row keeps its own `count=` and
   `freq=`. The counts of the rows it absorbed are not added to it, and the reference row's
-  `count=` still says how many accessions were behind the alignment before thinning.
+  `count=` still says how many accessions were behind the alignment before thinning. When
+  rows were dropped the reference row gains `sieved=<rows kept>/<rows read>`, so the file
+  itself says it is no longer the whole cohort.
 - **Rows that differ only by an insertion are the same row to the sieve.** An insertion has no
   column, so two haplotypes can carry identical rows and differ only in their `indels=`
   header. The sieve compares sequences, so it drops the second as an exact duplicate.
@@ -92,9 +94,12 @@ per record.
 
 **A cohort run in pieces is merged first and sieved once.** Thinning each piece and merging
 the results is not the same thing: a thinned alignment has lost rows without their counts, so
-[`disassembler merge`](merge.md) refuses it. An alignment left uncollapsed by `--no-merge`
-has one row per accession and no `tag=WT` row, so it is also the wrong thing to sieve: merge
-it, then sieve the result.
+[`disassembler merge`](merge.md) refuses it. It knows by the reference row, where the sieve
+records what it dropped: `sieved=256/283`, rows kept of rows read, written before
+`type=reference` whenever a row was dropped (a second pass keeps the first pass's total). An
+alignment left uncollapsed by `--no-merge` has one row per accession and no `tag=WT` row, so
+it is also the wrong thing to sieve, and the sieve warns when it is given one: merge it, then
+sieve the result.
 
 ## Before the sieve runs
 

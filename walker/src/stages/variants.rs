@@ -57,8 +57,8 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::stages::{parse, stitch};
 use crate::types::{
-    AltHaplotype, GafPath, MajorityReport, MinorityLeft, Orient, PathStep, Query, Strand,
-    Subgraph, UnitigGraph, UnitigId, VariantStats, KA_CEILING,
+    AltHaplotype, GafPath, MajorityReport, MinorityLeft, Orient, PathStep, Query, RefusedIndel,
+    Strand, Subgraph, UnitigGraph, UnitigId, VariantStats, KA_CEILING,
 };
 use std::collections::HashMap;
 
@@ -210,6 +210,8 @@ pub fn prefer_majority(
         // Reset every pass. The pass that applies nothing is the one that visited every fork
         // on the final route, so its tally is the set of sites actually left behind.
         let mut left = MinorityLeft::default();
+        // Reset with it: the indel alleles left behind on this pass's route.
+        let mut refused: Vec<RefusedIndel> = Vec::new();
         for i in 0..v.walk.len() - 1 {
             let (fork, taken) = (v.walk[i], v.walk[i + 1]);
             let branches = &v.out[fork as usize];
@@ -256,6 +258,24 @@ pub fn prefer_majority(
                 // undoing one another. The site is still reported; only the acting is off.
                 if !cfg.rescue_minority {
                     left.exempt_minority += 1;
+                    // Not acted on, but said: a branch holding half the fork or more (the
+                    // rescue's own bar) that would change the primary's length.
+                    for &alt in branches.iter().filter(|&&b| b != taken) {
+                        let ab = abund(alt);
+                        if ab < floor || (ab as f64 / total) < 0.5 {
+                            continue;
+                        }
+                        let Some((rejoin_at, detour)) =
+                            rejoin(&v.out, &v.at, alt, i, cfg.alt_max_detour)
+                        else {
+                            continue;
+                        };
+                        let steps = spliced(&current.steps, i, &detour, rejoin_at, subgraph);
+                        let delta = stitched_len(cfg, &steps, subgraph) as i64 - baseline_len as i64;
+                        if delta != 0 {
+                            refused.push(RefusedIndel { delta, vaf: ab as f64 / total });
+                        }
+                    }
                     continue;
                 }
                 // Even with rescues on, refuse where the fork is clipped: the rescue's only
@@ -304,21 +324,13 @@ pub fn prefer_majority(
             // choice stays deterministic.
             better.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-            for (alt, _) in better {
+            for (alt, alt_ab) in better {
                 let Some((rejoin_at, detour)) = rejoin(&v.out, &v.at, alt, i, cfg.alt_max_detour)
                 else {
                     why = Some(|l| l.no_rejoin += 1);
                     continue;
                 };
-                let mut steps: Vec<PathStep> = Vec::with_capacity(current.steps.len() + detour.len());
-                steps.extend_from_slice(&current.steps[..=i]);
-                for &o in &detour {
-                    steps.push(PathStep {
-                        node: subgraph.nodes[(o as usize) / 2],
-                        orient: orient_of(o),
-                    });
-                }
-                steps.extend_from_slice(&current.steps[rejoin_at..]);
+                let steps = spliced(&current.steps, i, &detour, rejoin_at, subgraph);
 
                 // Almost the same length rules as `find_alts`, so the two stages agree on what
                 // counts as an allele. Without that agreement an indel site could not be
@@ -339,12 +351,14 @@ pub fn prefer_majority(
                         || delta % 3 != 0)
                     {
                         why = Some(|l| l.length_refused += 1);
+                        refused.push(RefusedIndel { delta, vaf: alt_ab as f64 / total });
                         continue;
                     }
                 // The same cap, against the running total rather than this one swap. See
                 // `cumulative_delta` above for the accession that made this necessary.
                 if (cumulative_delta + delta).unsigned_abs() as usize > cfg.max_alt_indel {
                     why = Some(|l| l.length_refused += 1);
+                    refused.push(RefusedIndel { delta, vaf: alt_ab as f64 / total });
                     continue;
                 }
                 let prefix_len = stitched_len(cfg, &current.steps[..=i], subgraph);
@@ -418,6 +432,7 @@ pub fn prefer_majority(
         }
         if !applied {
             report.left = left;
+            report.refused_indels = refused;
             hit_cap = false;
             break;
         }
@@ -752,6 +767,24 @@ pub fn find_alts(
         identical,
     };
     Ok((alts, stats))
+}
+
+/// The route with the stretch after step `i` replaced by `detour`, up to where it rejoins.
+/// Every step is a real edge, so this is still a connected path.
+fn spliced(
+    route: &[PathStep],
+    i: usize,
+    detour: &[Oriented],
+    rejoin_at: usize,
+    subgraph: &Subgraph,
+) -> Vec<PathStep> {
+    let mut steps: Vec<PathStep> = Vec::with_capacity(route.len() + detour.len());
+    steps.extend_from_slice(&route[..=i]);
+    for &o in detour {
+        steps.push(PathStep { node: subgraph.nodes[(o as usize) / 2], orient: orient_of(o) });
+    }
+    steps.extend_from_slice(&route[rejoin_at..]);
+    steps
 }
 
 /// The gene's own sequencing depth: median `ka:f` over the nodes the walk uses.
@@ -1368,6 +1401,76 @@ mod tests {
         // And the same on a flanked window, now that such a window reaches the rule at all.
         assert!(prefer_majority(&c, &g, &s, &walked_window(1, 5), &q("ACGTAG")).unwrap().is_none(),
                 "nor on a flanked window");
+    }
+
+    /// What the consensus will not take, it names. The summary counts such forks across the
+    /// cohort, and a count does not say which accession's primary is the rarer allele: a
+    /// sample whose 80% allele is a one-base deletion reads as clean wild type everywhere
+    /// else.
+    #[test]
+    fn an_indel_majority_left_behind_is_reported_with_its_length_and_share() {
+        // Node 0 forks to 1 (walked) and 2, which rejoin at 3. k = 4, so each branch adds
+        // its length less 3.
+        let fork = |walked: (&str, f32), other: (&str, f32)| {
+            let fa = format!(
+                ">T_0 ka:f:100.0  L:+:1:+  L:+:2:+\nACGT\n\
+                 >T_1 ka:f:{}   L:-:0:-  L:+:3:+\n{}\n\
+                 >T_2 ka:f:{}   L:-:0:-  L:+:3:+\n{}\n\
+                 >T_3 ka:f:100.0  L:-:1:-  L:-:2:-\nGTAG\n",
+                walked.1, walked.0, other.1, other.0
+            );
+            parse::build(&"ACC".into(), Box::new(std::io::Cursor::new(fa.into_bytes())), u64::MAX).unwrap()
+        };
+        let left = |g: &UnitigGraph| {
+            let s = subgraph_of(g);
+            let (fixed, report) =
+                super::prefer_majority(&maj(true), g, &s, &walked(), &q("ACGTAG")).unwrap();
+            assert!(fixed.is_none(), "nothing here is taken");
+            report
+        };
+        let one = |r: &MajorityReport| {
+            assert_eq!(r.refused_indels.len(), 1, "{:?}", r.refused_indels);
+            (r.refused_indels[0].delta, r.refused_indels[0].notation())
+        };
+
+        // 80% of the fork is one base shorter than what was walked: a frameshift, refused.
+        let r = left(&fork(("CGTCA", 20.0), ("CGTA", 80.0)));
+        assert_eq!(r.left.length_refused, 1, "{:?}", r.left);
+        assert_eq!(one(&r), (-1, "-1:0.8000".to_string()));
+        // One base longer, at 60%.
+        let r = left(&fork(("CGTA", 40.0), ("CGTCA", 60.0)));
+        assert_eq!(one(&r), (1, "+1:0.6000".to_string()));
+
+        // The walked branch is itself a minority: exempt by default, so the fork is left for
+        // that reason, and the indel beside it is named all the same.
+        let r = left(&fork(("CGTCA", 5.0), ("CGTA", 95.0)));
+        assert_eq!((r.left.exempt_minority, r.left.length_refused), (1, 0), "{:?}", r.left);
+        assert_eq!(one(&r), (-1, "-1:0.9500".to_string()));
+
+        // A substitution left for the same reason is a site, and not an indel.
+        let r = left(&diamond(3.0, 12000.0));
+        assert_eq!(r.left.total(), 1);
+        assert!(r.refused_indels.is_empty(), "{:?}", r.refused_indels);
+        // Neither is an indel allele rarer than the walked one: there is nothing to prefer.
+        let r = left(&fork(("CGTA", 80.0), ("CGTCA", 20.0)));
+        assert_eq!(r.left.total(), 0);
+        assert!(r.refused_indels.is_empty(), "{:?}", r.refused_indels);
+    }
+
+    /// An indel the consensus does take is in the primary, and so is not among the refused.
+    #[test]
+    fn an_indel_majority_that_is_taken_is_not_reported_as_refused() {
+        let fa = ">T_0 ka:f:100.0  L:+:1:+  L:+:2:+\nACGT\n\
+                  >T_1 ka:f:40.0   L:-:0:-  L:+:3:+\nCGTA\n\
+                  >T_2 ka:f:60.0   L:-:0:-  L:+:3:+\nCGTCCCA\n\
+                  >T_3 ka:f:100.0  L:-:1:-  L:-:2:-\nGTAG\n";
+        let g = parse::build(&"ACC".into(), Box::new(std::io::Cursor::new(fa.as_bytes().to_vec())), u64::MAX).unwrap();
+        let s = subgraph_of(&g);
+        let (fixed, report) =
+            super::prefer_majority(&maj(true), &g, &s, &walked(), &q("ACGTAG")).unwrap();
+        assert!(fixed.is_some(), "the 60% allele inserts a codon and is taken");
+        assert_eq!(report.swaps, 1);
+        assert!(report.refused_indels.is_empty(), "{:?}", report.refused_indels);
     }
 
     /// 60/40: both alleles clear the gates, so the minor one is a real second haplotype.

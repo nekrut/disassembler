@@ -35,7 +35,7 @@ pub fn read_input(path: &Path, what: &str) -> Result<Vec<u8>> {
         )));
     }
     if !bytes.starts_with(&GZIP_MAGIC) {
-        return Ok(bytes);
+        return Ok(without_bom(bytes));
     }
     // MultiGzDecoder, so a file of several gzip members (bgzip, or `cat a.gz b.gz`) is read
     // whole rather than stopping after the first.
@@ -44,7 +44,27 @@ pub fn read_input(path: &Path, what: &str) -> Result<Vec<u8>> {
         .map_err(|e| {
             Error::Input(format!("{what} {}: corrupt gzip data: {e}", path.display()))
         })?;
-    Ok(out)
+    Ok(without_bom(out))
+}
+
+/// The text without a leading UTF-8 byte-order mark, which Windows editors and Excel write.
+/// Left in, it became part of the first accession or hid the first `>`.
+fn without_bom(mut bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+    }
+    bytes
+}
+
+/// The lines of `text`, ended by LF, CRLF or a lone CR. `str::lines` does not split on a lone
+/// CR, so a list saved with old Mac line ends was read as one accession.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').flat_map(|l| l.strip_suffix('\r').unwrap_or(l).split('\r'))
+}
+
+/// A line end in a FASTA: LF or CR, so CRLF leaves an empty line the readers skip.
+fn is_line_end(b: &u8) -> bool {
+    matches!(b, b'\n' | b'\r')
 }
 
 /// The list as it will be processed.
@@ -76,7 +96,7 @@ pub fn read_accession_list_counted(
 
     let mut out = Vec::new();
     let mut uppercased = 0usize;
-    for (lineno, raw) in text.lines().enumerate() {
+    for (lineno, raw) in lines(&text).enumerate() {
         let line = raw.trim();
         // Trimming first is forgiving and treats an indented comment as a comment.
         if line.is_empty() || line.starts_with('#') {
@@ -102,10 +122,10 @@ pub fn read_accession_list_counted(
         );
     }
 
+    // An empty list is an empty cohort, which the run reports as an empty alignment.
     if out.is_empty() {
-        return Err(Error::Input(format!(
-            "no accessions in {shown} (blank lines and # comments are skipped)"
-        )));
+        eprintln!("[warn] no accessions in {shown} (blank lines and # comments are skipped)");
+        return Ok((out, 0));
     }
 
     let mut seen = std::collections::HashSet::new();
@@ -199,11 +219,7 @@ pub fn read_query_from(path: &Path, bytes: &[u8]) -> Result<Query> {
     let mut header: Option<String> = None;
     let mut seq: Vec<u8> = Vec::new();
 
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = match line.strip_suffix(b"\r") {
-            Some(l) => l,
-            None => line,
-        };
+    for line in bytes.split(is_line_end) {
         if line.first() == Some(&b'>') {
             if let Some(h) = header.take() {
                 records.push((h, std::mem::take(&mut seq)));
@@ -308,8 +324,7 @@ pub fn read_query_set_from(sources: &[(PathBuf, Vec<u8>)]) -> Result<Vec<Query>>
         let mut records: Vec<(String, Vec<u8>)> = Vec::new();
         let mut header: Option<String> = None;
         let mut seq: Vec<u8> = Vec::new();
-        for line in bytes.split(|&b| b == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+        for line in bytes.split(is_line_end) {
             if line.first() == Some(&b'>') {
                 if let Some(h) = header.take() {
                     records.push((h, std::mem::take(&mut seq)));
@@ -435,6 +450,46 @@ mod tests {
         std::fs::remove_file(p).ok();
     }
 
+    /// What Windows editors and Excel write: a byte-order mark, CRLF, or old Mac line ends.
+    #[test]
+    fn a_list_with_a_byte_order_mark_or_lone_cr_line_ends_is_read() {
+        let want = vec!["SRR8209082", "DRR000252"];
+        for (name, bytes) in [
+            ("bom.txt", &b"\xEF\xBB\xBFSRR8209082\nDRR000252\n"[..]),
+            ("bomcrlf.txt", b"\xEF\xBB\xBFSRR8209082\r\nDRR000252\r\n"),
+            ("cr.txt", b"SRR8209082\rDRR000252\r"),
+            ("mixed.txt", b"SRR8209082\r\n\rDRR000252"),
+        ] {
+            let p = tmp(name, bytes);
+            assert_eq!(read_accession_list(&p).unwrap(), want, "{name}");
+            std::fs::remove_file(p).ok();
+        }
+        // After decompression too, and the mark is only dropped from the head.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"\xEF\xBB\xBFSRR8209082\nDRR000252\n").unwrap();
+        let p = tmp("bom.txt.gz", &gz.finish().unwrap());
+        assert_eq!(read_accession_list(&p).unwrap(), want);
+        std::fs::remove_file(p).ok();
+        let p = tmp("bom_inside.txt", b"SRR8209082\n\xEF\xBB\xBFDRR000252\n");
+        assert!(read_accession_list(&p).is_err());
+        std::fs::remove_file(p).ok();
+    }
+
+    /// The line a refusal names counts CRLF and a lone CR as one line end each.
+    #[test]
+    fn a_refused_entry_is_named_by_its_line_whatever_the_line_ends() {
+        for (name, bytes) in [
+            ("ln_lf.txt", &b"SRR1\n\nnot/ok\n"[..]),
+            ("ln_crlf.txt", b"SRR1\r\n\r\nnot/ok\r\n"),
+            ("ln_cr.txt", b"SRR1\r\rnot/ok\r"),
+        ] {
+            let p = tmp(name, bytes);
+            let err = read_accession_list(&p).unwrap_err().to_string();
+            assert!(err.contains(&format!("{name}:3")), "{err}");
+            std::fs::remove_file(p).ok();
+        }
+    }
+
     /// A list the wrapper resolved is named by what it came from, never by the descriptor
     /// it arrived on.
     #[test]
@@ -456,10 +511,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_list_is_an_error_not_an_empty_run() {
-        let p = tmp("empty.txt", b"# only comments\n\n");
-        assert!(read_accession_list(&p).is_err());
-        std::fs::remove_file(p).ok();
+    fn an_empty_list_is_an_empty_cohort() {
+        for (name, bytes) in [("empty.txt", &b"# only comments\n\n"[..]), ("zero.txt", &b""[..])] {
+            let p = tmp(name, bytes);
+            let (accessions, listed) = read_accession_list_counted(&p, None).unwrap();
+            assert!(accessions.is_empty() && listed == 0, "{name}");
+            std::fs::remove_file(p).ok();
+        }
     }
 
     #[test]
@@ -493,6 +551,27 @@ mod tests {
     fn handles_crlf_line_endings() {
         let p = tmp("crlf.fasta", b">pfcrt\r\nACGT\r\nACGT\r\n");
         assert_eq!(read_query(&p).unwrap().seq, b"ACGTACGT".to_vec());
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn a_reference_with_a_byte_order_mark_or_lone_cr_line_ends_is_read() {
+        for (name, bytes) in [
+            ("bom.fasta", &b"\xEF\xBB\xBF>pfcrt x\nACGT\nACGT\n"[..]),
+            ("cr.fasta", b">pfcrt x\rACGT\rACGT\r"),
+            ("bomcrlf.fasta", b"\xEF\xBB\xBF>pfcrt x\r\nACGT\r\nACGT\r\n"),
+        ] {
+            let p = tmp(name, bytes);
+            let q = read_query(&p).unwrap();
+            assert_eq!((q.record_id.as_str(), q.seq.as_slice()), ("pfcrt", &b"ACGTACGT"[..]), "{name}");
+            let set = read_query_set(std::slice::from_ref(&p)).unwrap();
+            assert_eq!(set[0].seq, b"ACGTACGT".to_vec(), "{name}");
+            std::fs::remove_file(p).ok();
+        }
+        let p = tmp("cr_two.fasta", b">a\rACGT\r>b\rTTTT\r");
+        let set = read_query_set(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set[1].seq, b"TTTT".to_vec());
         std::fs::remove_file(p).ok();
     }
 

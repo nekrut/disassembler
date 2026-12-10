@@ -1372,6 +1372,67 @@ class TestIndelsAcrossOverlappingHsps(unittest.TestCase):
                 self.assertEqual(rec["indels"], "71del", "trusted, not (edge)")
                 self.assertEqual(rec["status"], "FLAGGED_FRAMESHIFT")
 
+    # Contigs 1..75 and 46..120 overlap on 46..75, and the row passes from the first to the
+    # second after reference base 60: each position goes to the contig it lies deeper inside.
+    @staticmethod
+    def two_contigs(change):
+        """Both contigs with `change(qseq, sseq, first)` applied, `first` their 0-based start."""
+        a = change(CDS120[:75], CDS120[:75], 0)
+        b = change(CDS120[45:], CDS120[45:], 45)
+        return [(98.67, 1, 75, *a), (98.67, 46, 120, *b)]
+
+    def test_an_insertion_where_two_contigs_hand_over_is_kept(self):
+        # Its left flank is the first contig's and its right flank the second's, so neither
+        # supplied both, and it used to be dropped though both carry it: a frameshifted gene
+        # came out CLEAN_FULL_LENGTH in the wild-type haplotype.
+        def ins(bases):
+            return lambda q, s, first: (q[:60 - first] + "-" * len(bases) + q[60 - first:],
+                                        s[:60 - first] + bases + s[60 - first:])
+        for bases, status in (("G", "FLAGGED_FRAMESHIFT"), ("GCA", "CLEAN_FULL_LENGTH")):
+            a, b = self.two_contigs(ins(bases))
+            for n, rows in enumerate(([a, b], [b, a], [(99.5,) + a[1:], b])):
+                with self.subTest(bases=bases, order=n):
+                    rec = self.run_rows(f"ins{len(bases)}_{n}", CDS120, rows)
+                    self.assertEqual(rec["indels"], f"60_61ins{bases}")
+                    self.assertEqual(rec["status"], status)
+        # One contig over the whole gene says the same.
+        q, s = ins("G")(CDS120, CDS120, 0)
+        rec = self.run_rows("ins_whole", CDS120, [(99.17, 1, 120, q, s)])
+        self.assertEqual((rec["indels"], rec["status"]), ("60_61insG", "FLAGGED_FRAMESHIFT"))
+
+    def test_a_deletion_the_handover_cuts_through_is_one_deletion(self):
+        # Reference 60..61 deleted in both: base 60 is the first contig's and 61 the second's.
+        # The row showed the two gaps and no indel, so the frame rule never saw them.
+        def gone(q, s, first):
+            return q, s[:59 - first] + "--" + s[61 - first:]
+        a, b = self.two_contigs(gone)
+        for n, rows in enumerate(([a, b], [b, a])):
+            with self.subTest(order=n):
+                tiling = self.tile(CDS120, rows)
+                self.assertEqual([e.notation() for e in tiling.indels], ["60_61del"])
+                self.assertEqual(tiling.seq, CDS120[:59] + "--" + CDS120[61:])
+                self.assertEqual(tiling.covered, 120, "a trusted deletion counts as covered")
+                rec = self.run_rows(f"del{n}", CDS120, rows)
+                self.assertEqual(rec["status"], "FLAGGED_FRAMESHIFT")
+
+    def test_an_indel_only_one_of_them_carries_is_still_a_disagreement(self):
+        # The control: the contigs must agree. What one shows and the other does not is not
+        # in the row, and is reported as two contigs disagreeing.
+        def ins(bases):
+            return lambda q, s, first: (q[:60 - first] + "-" * len(bases) + q[60 - first:],
+                                        s[:60 - first] + bases + s[60 - first:])
+        plain = lambda q, s, first: (q, s)
+        with_g, with_t = self.two_contigs(ins("G")), self.two_contigs(ins("T"))
+        without = self.two_contigs(plain)
+        for name, rows in (("one", [with_g[0], without[1]]), ("other", [without[0], with_g[1]]),
+                           ("differ", [with_g[0], with_t[1]])):
+            with self.subTest(case=name):
+                tiling = self.tile(CDS120, rows)
+                self.assertEqual(tiling.indels, [])
+                self.assertEqual(tiling.conflicts, (60,))
+                rec = self.run_rows(f"lone_{name}", CDS120, rows)
+                self.assertEqual(rec["status"], "FLAGGED_MIXED_HSPS")
+
     def test_one_contig_alone_still_sees_it_as_an_edge_artefact(self):
         # The control: with nothing to corroborate it, a deletion 4 bases from the only
         # contig's end stays untrusted, which is the behaviour INDEL_EDGE_WINDOW exists for.
@@ -2172,6 +2233,30 @@ class TestNoMerge(unittest.TestCase):
 
     def summary(self, name):
         return json.loads((self.dir / f"{name}.summary.json").read_text())
+
+    def test_an_input_at_a_derived_name_is_kept_and_never_written_over(self):
+        # The table sits where --accession-table would go: without the flag it was removed
+        # as an earlier run's file, and it is the run's own input.
+        table = self.dir / "t.accessions.tsv"
+        text = self.tsv.read_text()
+        table.write_text(text)
+        (self.dir / "t.haplotypes.tsv").write_text("an earlier run's\n")
+        rc, _, err, out = self.run_tile("t", tsv=table)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(table.read_text(), text)
+        self.assertFalse((self.dir / "t.haplotypes.tsv").exists(), "that one was stale")
+        self.assertTrue(out.read_bytes().startswith(b">REFERENCE_cds60 "))
+        rc, _, err, _ = self.run_tile("t", "--accession-table", tsv=table)
+        self.assertEqual(rc, 2)
+        self.assertIn("--accession-table would overwrite the input", err)
+        self.assertEqual(table.read_text(), text)
+        # The reference under another name is still the reference.
+        link = self.dir / "r.fasta"
+        link.symlink_to(self.ref)
+        rc, _, err, _ = self.run_tile("r")
+        self.assertEqual(rc, 2)
+        self.assertIn("-o would overwrite the input", err)
+        self.assertEqual(self.ref.read_text(), f">cds60\n{CDS60}\n")
 
     def test_the_alignment_is_the_rows_per_accession_writes(self):
         rc, _, err, _ = self.run_tile("d", "--per-accession")
