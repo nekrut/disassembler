@@ -14,8 +14,8 @@ so the result is the alignment one run over the whole cohort would have written.
 
 ```bash
 # Each job leaves its alignment uncollapsed, and one merge collapses them all
-disassembler walk --ref gene.fasta --input part_01.txt -o parts/part_01.fasta --no-merge
-disassembler walk --ref gene.fasta --input part_02.txt -o parts/part_02.fasta --no-merge
+disassembler walk --ref gene.fasta --input part_01.txt -o parts/part_01.fasta --no-merge --allow-empty
+disassembler walk --ref gene.fasta --input part_02.txt -o parts/part_02.fasta --no-merge --allow-empty
 disassembler merge --input parts/part_01.fasta parts/part_02.fasta -o merged.fasta
 ```
 
@@ -172,10 +172,15 @@ their SNV tables.
 
 ```bash
 for t in hits_*.tsv.gz; do
-    disassembler tile --ref gene.fasta --input "$t" -o "tiled/$(basename "$t" .tsv.gz).fasta" --no-merge
+    disassembler tile --ref gene.fasta --input "$t" -o "tiled/$(basename "$t" .tsv.gz).fasta" \
+        --no-merge --allow-empty
 done
 disassembler merge --input tiled/*.fasta -o merged.fasta
 ```
+
+`--allow-empty` does here what it does for `walk`: a table in which no accession is clean and
+full-length writes the reference row alone instead of failing. A table holding only weak hits
+often has none.
 
 One LexicMap table does not need this: `tile` streams it in one pass. If a table is cut by
 hand, cut it where the accession changes. A run whose rows land in two pieces is tiled twice,

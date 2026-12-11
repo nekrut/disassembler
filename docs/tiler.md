@@ -238,10 +238,14 @@ A search that left several tables is tiled table by table and collapsed once, wh
 alignment one table holding all of them would (see [`merge.md`](merge.md)):
 
 ```bash
-disassembler tile --ref gene.fasta --input hits_1.tsv.gz -o tiled/hits_1.fasta --no-merge
-disassembler tile --ref gene.fasta --input hits_2.tsv.gz -o tiled/hits_2.fasta --no-merge
+disassembler tile --ref gene.fasta --input hits_1.tsv.gz -o tiled/hits_1.fasta --no-merge --allow-empty
+disassembler tile --ref gene.fasta --input hits_2.tsv.gz -o tiled/hits_2.fasta --no-merge --allow-empty
 disassembler merge --input tiled/hits_1.fasta tiled/hits_2.fasta -o merged.fasta
 ```
+
+`--allow-empty` keeps a table in which no accession is clean and full-length from failing: its
+alignment is the reference row alone, which `merge` reads as zero rows. A table holding only
+weak hits often has none.
 
 `-o` names a file, the alignment, and every other output is named after it by replacing its
 final extension: `-o erg11.fasta` gives `erg11.summary.json`, `erg11.accessions.tsv` and so
