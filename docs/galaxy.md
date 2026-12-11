@@ -77,9 +77,19 @@ A job whose alignment comes out empty fails unless `--allow-empty` is set, so a 
 decides whether an empty shard is a soft or a hard failure. That includes a job handed an
 empty list, which is what `stratify --allow-empty` writes when nothing was selected: `walk`
 takes it as an empty cohort and writes the reference row alone. `--allow-empty` forgives an empty
-alignment and nothing else: a job in which every accession errored fails with exit code 3
-regardless, and one in which some did fails too, with 4 when the alignment has rows (see
-[`walker_reference.md`](walker_reference.md#exit-status)).
+alignment and nothing else.
+
+Accessions that errored are told apart by the exit code (see
+[`walker_reference.md`](walker_reference.md#exit-status)). A job in which every accession
+errored exits 3 and fails, whatever `--allow-empty` says. So does one in which some errored
+and the rest gave no row, with exit code 1: an empty alignment is forgiven only when nothing
+errored. A job in which some errored and the alignment still has rows exits 4, which on the
+command line is a failure like any other nonzero code, but which the wrapper declares a
+warning: the job succeeds and keeps its outputs, because the alignment it wrote is real, for
+the accessions that finished. The ones that errored are missing from it. Their messages are on
+the job's stderr, and the accession table, when it was asked for, lists them with the `error`
+outcome. An accession Logan does not have, or one over the size cap, is not an error: it gives
+no row and leaves the exit code alone.
 
 ### Scatter
 
@@ -109,11 +119,18 @@ stratify -> Split file -> walk --no-merge --allow-empty (mapped) -> merge -> [si
 
 - **`--allow-empty` on the mapped step.** A piece in which no accession is clean then succeeds
   with an alignment holding the reference row alone, which `merge` reads as zero rows. Without
-  it one empty piece fails its job and leaves a hole in the collection. It forgives an empty
-  alignment only: a job in which an accession errored still fails, and those are filtered out
-  or rerun before merging. The failed job is the only signal: outside Galaxy `merge` reads
-  the summary beside each input and warns about a run that did not exit 0, but a dataset has
-  no summary beside it.
+  it one empty piece fails its job and leaves a hole in the collection.
+- **A piece in which some accessions errored still goes to `merge`.** Its job succeeds with a
+  warning (exit 4, see above), and its alignment holds the accessions that finished, so the
+  merged counts leave out the ones that errored. `merge` cannot see this in Galaxy: outside it,
+  `merge` reads the summary beside each input and warns about a run that did not exit 0, but a
+  dataset has no summary beside it. To find them, turn on the accession table on the mapped
+  step and look for the `error` outcome, or read the stderr of jobs that ended with exit code
+  4. Those accessions can be walked again as a piece of their own and merged with the rest;
+  the counts are then complete, though haplotypes with equal counts may come out in a
+  different order than a single job would give them. A piece with errors and no row fails its
+  job (exit 3 when every accession errored, 1 otherwise) and leaves a hole in the collection
+  until it is rerun.
 - **Collection order is cohort order.** `merge` breaks ties between haplotypes of equal count
   by which it met first, reading its inputs in order. When the pieces are contiguous and the
   collection is in the list's order (Split file set to keep the order of the lines, not to
